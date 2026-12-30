@@ -1,0 +1,8 @@
+.env
+venv/
+__pycache__/
+*.pyc
+db.sqlite3
+.paddlex/
+private_document_uploads/
+private_ml_models/

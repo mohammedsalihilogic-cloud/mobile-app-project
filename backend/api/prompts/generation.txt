@@ -1,0 +1,4 @@
+Create an editable draft using only the supplied facts and request. Do not add
+names, dates, amounts, promises, or events that are not present in the input.
+When information is missing, use a short placeholder or state that it is missing.
+Return only the draft; never send it or save it.

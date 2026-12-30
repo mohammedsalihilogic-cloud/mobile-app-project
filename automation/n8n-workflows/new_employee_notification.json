@@ -1,0 +1,35 @@
+{
+  "name": "New Employee Notification",
+  "nodes": [
+    {
+      "parameters": {"httpMethod": "POST", "path": "new_employee_notification", "responseMode": "onReceived"},
+      "id": "webhook-new-employee",
+      "name": "Django Webhook",
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 2,
+      "position": [-400, 0],
+      "webhookId": "new_employee_notification"
+    },
+    {
+      "parameters": {
+        "fromEmail": "={{ $env.N8N_SMTP_FROM }}",
+        "toEmail": "={{ $json.body.email || $env.N8N_ADMIN_EMAIL }}",
+        "subject": "=New employee: {{ $json.body.employee_name }}",
+        "text": "=A new employee was created: {{ JSON.stringify($json.body) }}"
+      },
+      "id": "email-new-employee",
+      "name": "Send Email",
+      "type": "n8n-nodes-base.emailSend",
+      "typeVersion": 2,
+      "position": [-100, 0],
+      "credentials": {}
+    }
+  ],
+  "pinData": {},
+  "connections": {
+    "Django Webhook": {"main": [[{"node": "Send Email", "type": "main", "index": 0}]]}
+  },
+  "active": false,
+  "settings": {"executionOrder": "v1"},
+  "versionId": "00000000-0000-4000-8000-000000000001"
+}
