@@ -13,6 +13,7 @@ class GlassTextField extends StatefulWidget {
   final ValueChanged<String>? onChanged;
   final ValueChanged<String>? onSubmitted;
   final bool obscureText;
+  final TextInputAction? textInputAction;
 
   const GlassTextField({
     super.key,
@@ -25,6 +26,7 @@ class GlassTextField extends StatefulWidget {
     this.onChanged,
     this.onSubmitted,
     this.obscureText = false,
+    this.textInputAction,
   });
 
   @override
@@ -77,6 +79,7 @@ class _GlassTextFieldState extends State<GlassTextField> {
           obscureText: widget.obscureText,
           onChanged: widget.onChanged,
           onSubmitted: widget.onSubmitted,
+          textInputAction: widget.textInputAction,
           decoration: InputDecoration(
             labelText: widget.labelText,
             hintText: widget.hintText,

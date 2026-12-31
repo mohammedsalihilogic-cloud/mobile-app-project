@@ -5,11 +5,11 @@ from services.ai_provider import AIProviderUnavailable
 from django.contrib.auth import get_user_model
 from django.core.cache import cache
 from django.core.files.uploadedfile import SimpleUploadedFile
-from django.test import TestCase, override_settings
+from django.test import TestCase
 from rest_framework.test import APIClient
 
 from api.ai_service import AIResult, complete_ai
-from services.grok_audio_service import transcribe_audio
+from services.faster_whisper_service import VoiceAudioError, transcribe_audio
 from services.grok_service import (
     GrokClient,
     GrokService,
@@ -146,21 +146,31 @@ class GrokServiceTests(TestCase):
         self.assertEqual(detect_language('வணக்கம்'), 'ta')
         self.assertEqual(detect_language('Hello'), 'en')
 
-    def test_audio_transcription_requires_local_whisper_configuration(self):
+    def test_voice_tamil_replies_are_requested_in_latin_tanglish(self):
+        with patch('services.grok_service.get_ai_client') as get_client:
+            get_client.return_value.chat.return_value = {
+                'content': 'Vanakkam!',
+                'model': 'qwen3:0.6b',
+            }
+            result = GrokService().chat(
+                'வணக்கம்',
+                language='ta',
+                reply_style='tanglish',
+            )
+
+        system_message = get_client.return_value.chat.call_args.args[0][0]['content']
+        self.assertIn('Tanglish', system_message)
+        self.assertIn('Latin letters', system_message)
+        self.assertEqual(result['language'], 'ta')
+
+    def test_audio_transcription_rejects_an_unsupported_type(self):
         upload = SimpleUploadedFile(
-            'voice\r\nbad.wav',
-            b'RIFF-audio-bytes',
-            content_type='audio/wav',
+            'voice.txt',
+            b'not audio',
+            content_type='text/plain',
         )
-        with (
-            override_settings(
-                AI_VOICE_MAX_UPLOAD_BYTES=1024,
-                WHISPER_CPP_EXECUTABLE='',
-                WHISPER_CPP_MODEL='',
-            ),
-            self.assertRaisesRegex(AIProviderUnavailable, 'Install whisper.cpp'),
-        ):
-            transcribe_audio(upload, language='ta')
+        with self.assertRaisesRegex(VoiceAudioError, 'Unsupported audio format'):
+            transcribe_audio(upload)
 
 
 class AIAssistantEndpointTests(TestCase):

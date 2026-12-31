@@ -7,11 +7,17 @@ abstract interface class AiWorkspaceApi {
   Future<Map<String, dynamic>> assistantHistory();
   Future<Map<String, dynamic>> chat(String message, String? conversationId);
   Future<Map<String, dynamic>> analyzeResume(String text);
+  Future<Map<String, dynamic>> transcribeVoice({
+    required Uint8List bytes,
+    required String fileName,
+    required String language,
+  });
   Future<Map<String, dynamic>> scanDocument({
     required Uint8List bytes,
     required String fileName,
     required String documentType,
   });
+  Future<Map<String, dynamic>> documentScanStatus(int scanId);
   Future<Map<String, dynamic>> confirmDocument({
     required int scanId,
     required String target,
@@ -70,6 +76,17 @@ class DjangoAiWorkspaceApi implements AiWorkspaceApi {
       AiService.resumeAnalyze(text);
 
   @override
+  Future<Map<String, dynamic>> transcribeVoice({
+    required Uint8List bytes,
+    required String fileName,
+    required String language,
+  }) => AiService.transcribeVoice(
+    bytes: bytes,
+    fileName: fileName,
+    language: language,
+  );
+
+  @override
   Future<Map<String, dynamic>> scanDocument({
     required Uint8List bytes,
     required String fileName,
@@ -79,6 +96,10 @@ class DjangoAiWorkspaceApi implements AiWorkspaceApi {
     fileName: fileName,
     documentType: documentType,
   );
+
+  @override
+  Future<Map<String, dynamic>> documentScanStatus(int scanId) =>
+      AiService.documentScanStatus(scanId);
 
   @override
   Future<Map<String, dynamic>> confirmDocument({

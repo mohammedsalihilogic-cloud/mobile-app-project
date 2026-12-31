@@ -313,10 +313,44 @@ class _CustomerPageState extends State<CustomerPage> {
     super.dispose();
   }
 
-  Future<void> openForm([Customer? old]) async {
+  void setSearchQuery(String query) {
+    setState(() {
+      _query = query;
+      _searchController.value = TextEditingValue(
+        text: query,
+        selection: TextSelection.collapsed(offset: query.length),
+      );
+    });
+  }
+
+  Future<void> openForm([Customer? old]) => _openForm(old);
+
+  Future<void> openVoiceForm({
+    Map<String, String> voiceFields = const {},
+    String voiceLanguage = 'en',
+  }) => _openForm(
+    null,
+    voiceFields: voiceFields,
+    voiceInitiated: true,
+    voiceLanguage: voiceLanguage,
+  );
+
+  Future<void> _openForm(
+    Customer? old, {
+    Map<String, String> voiceFields = const {},
+    bool voiceInitiated = false,
+    String voiceLanguage = 'en',
+  }) async {
     final result = await Navigator.push<Customer>(
       context,
-      sharedAxisRoute(CustomerFormPage(customer: old)),
+      sharedAxisRoute(
+        CustomerFormPage(
+          customer: old,
+          initialValues: voiceFields,
+          voiceInitiated: voiceInitiated,
+          voiceLanguage: voiceLanguage,
+        ),
+      ),
     );
     if (!mounted || result == null) return;
 
@@ -706,7 +740,17 @@ class _CustomerPageState extends State<CustomerPage> {
 
 class CustomerFormPage extends StatefulWidget {
   final Customer? customer;
-  const CustomerFormPage({super.key, this.customer});
+  final Map<String, String> initialValues;
+  final bool voiceInitiated;
+  final String voiceLanguage;
+
+  const CustomerFormPage({
+    super.key,
+    this.customer,
+    this.initialValues = const {},
+    this.voiceInitiated = false,
+    this.voiceLanguage = 'en',
+  });
 
   @override
   State<CustomerFormPage> createState() => _CustomerFormPageState();
@@ -719,6 +763,7 @@ class _CustomerFormPageState extends State<CustomerFormPage>
   final companyPanController = TextEditingController();
   String existingCompanyPanLast4 = '';
   bool saving = false;
+  bool _voiceSummarySpeaking = false;
   bool _dirty = false;
   bool _reviewing = false;
   int _currentStep = 0;
@@ -783,7 +828,9 @@ class _CustomerFormPageState extends State<CustomerFormPage>
     }
 
     final c = widget.customer;
-    if (c == null) restoreSessionDraft('customer', fields);
+    if (c == null && !widget.voiceInitiated) {
+      restoreSessionDraft('customer', fields);
+    }
     if (c != null) {
       final values = <String, String>{
         'Client ID': c.clientId,
@@ -845,6 +892,10 @@ class _CustomerFormPageState extends State<CustomerFormPage>
       markAuto(['Client ID', 'Client Status', 'AMC Status']);
       fillNextCode('customer', 'Client ID');
     }
+    for (final entry in widget.initialValues.entries) {
+      if (fields.containsKey(entry.key)) fields[entry.key]!.text = entry.value;
+    }
+    _dirty = widget.voiceInitiated && widget.initialValues.isNotEmpty;
 
     watchFields({
       'Phone Number': () => setAuto('WhatsApp Number', val('Phone Number')),
@@ -855,6 +906,53 @@ class _CustomerFormPageState extends State<CustomerFormPage>
       'AMC Start Date': _calcAmcExpiry,
       'AMC Expiry Date': _calcAmcStatus,
     });
+  }
+
+  Future<void> _confirmVoiceSave() async {
+    final confirmed = await showVoiceSaveConfirmation(
+      context,
+      summary: _voiceSaveSummary(),
+      language: widget.voiceLanguage,
+    );
+    if (!mounted) return;
+    if (confirmed != true) {
+      if (confirmed == false) {
+        showMsg(context, 'Save cancelled. No customer was saved.');
+      }
+      return;
+    }
+    await save();
+  }
+
+  String _voiceSaveSummary() {
+    final details = [
+      if (val('Company / Client Name').isNotEmpty)
+        'company ${val('Company / Client Name')}',
+      if (val('Phone Number').isNotEmpty) 'phone ${val('Phone Number')}',
+    ];
+    return details.isEmpty
+        ? 'Review customer details before saving'
+        : 'Save customer. ${details.join(', ')}';
+  }
+
+  Future<void> _handleSavePress() async {
+    if (_voiceSummarySpeaking) return;
+    if (_reviewing && widget.voiceInitiated) {
+      setState(() => _voiceSummarySpeaking = true);
+      try {
+        await speakVoiceSaveSummary(
+          summary: _voiceSaveSummary(),
+          language: widget.voiceLanguage,
+        );
+      } catch (error) {
+        if (mounted) {
+          showMsg(context, 'Could not read the details aloud: $error');
+        }
+      } finally {
+        if (mounted) setState(() => _voiceSummarySpeaking = false);
+      }
+    }
+    await save();
   }
 
   String val(String key) => fields[key]!.text.trim();
@@ -1083,6 +1181,23 @@ class _CustomerFormPageState extends State<CustomerFormPage>
     return ListView(
       padding: const EdgeInsets.all(18),
       children: [
+        if (widget.voiceInitiated)
+          Card(
+            child: ListTile(
+              leading: const Icon(Icons.mic_none),
+              title: const Text('Save by voice'),
+              subtitle: const Text(
+                'Hear the entered details, then say yes or no.',
+              ),
+              trailing: IconButton(
+                tooltip: 'Confirm save by voice',
+                onPressed: saving || _voiceSummarySpeaking
+                    ? null
+                    : _confirmVoiceSave,
+                icon: const Icon(Icons.record_voice_over),
+              ),
+            ),
+          ),
         Card(
           child: ListTile(
             leading: Icon(
@@ -1423,13 +1538,13 @@ class _CustomerFormPageState extends State<CustomerFormPage>
         ),
         bottomNavigationBar: stickySaveBar(
           context,
-          saving: saving,
+          saving: saving || _voiceSummarySpeaking,
           label: _reviewing
               ? (widget.customer == null ? 'Save customer' : 'Update customer')
               : _currentStep < groups.length - 1
               ? 'Next'
               : 'Review details',
-          onPressed: save,
+          onPressed: _handleSavePress,
         ),
         body: AppBackground(
           child: ValidationShake(

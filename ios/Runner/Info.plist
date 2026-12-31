@@ -25,11 +25,11 @@
 	<key>CFBundleVersion</key>
 	<string>$(FLUTTER_BUILD_NUMBER)</string>
 	<key>NSMicrophoneUsageDescription</key>
-	<string>Record voice notes to create editable iLogic meeting drafts.</string>
+	<string>Record up to 60 seconds of English speech for transcription and review.</string>
 	<key>NSCameraUsageDescription</key>
 	<string>Capture or scan documents and images for AI-assisted review.</string>
 	<key>NSSpeechRecognitionUsageDescription</key>
-	<string>Transcribe English or Tamil voice notes into editable iLogic drafts.</string>
+	<string>Transcribe speech for the AI Center.</string>
 	<key>LSRequiresIPhoneOS</key>
 	<true/>
 	<key>UIApplicationSceneManifest</key>

@@ -1,16 +1,25 @@
+import 'dart:async';
 import 'dart:convert';
+import 'dart:typed_data';
 import 'package:animations/animations.dart';
 import 'package:file_picker/file_picker.dart';
 import 'package:fl_chart/fl_chart.dart';
+import 'package:flutter/foundation.dart'
+    show TargetPlatform, defaultTargetPlatform, kIsWeb;
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
+import 'package:flutter_tts/flutter_tts.dart';
+import 'package:image_cropper/image_cropper.dart';
 import 'package:image_picker/image_picker.dart';
+import 'package:record/record.dart';
 import 'package:share_plus/share_plus.dart';
-import 'package:speech_to_text/speech_to_text.dart' as stt;
 
 import '../../core/ui/index.dart';
 import '../../services/api_service.dart';
+import '../../services/wav_encoder.dart';
 import 'ai_workspace_api.dart';
+import 'voice_activity_detector.dart';
+import 'voice_navigation.dart';
 
 Route<T> _aiSharedAxisRoute<T>(Widget page) => PageRouteBuilder<T>(
   pageBuilder: (_, _, _) => page,
@@ -29,7 +38,7 @@ Route<T> _aiSharedAxisRoute<T>(Widget page) => PageRouteBuilder<T>(
 
 String _safeError(Object error) {
   final message = error.toString().replaceFirst(
-    RegExp(r'^(Exception|StateError):\s*'),
+    RegExp(r'^(Exception|StateError|TimeoutException):\s*'),
     '',
   );
   if (message.toLowerCase().contains('timeout')) {
@@ -44,6 +53,38 @@ Map<String, dynamic> _map(dynamic value) =>
 List<dynamic> _list(dynamic value) => value is List ? value : const [];
 
 String _text(dynamic value) => value?.toString() ?? '';
+
+String? _documentReviewFieldError(String key, String value) {
+  if (value.isEmpty) return null;
+  final field = key.split('.').last.toLowerCase();
+  if (field == 'email' &&
+      !RegExp(r'^[^@\s]+@[^@\s]+\.[^@\s]{2,}$').hasMatch(value)) {
+    return 'Enter a valid email address.';
+  }
+  if ({
+    'phone',
+    'whatsapp',
+    'alternate_phone',
+    'emergency_contact_phone',
+  }.contains(field)) {
+    final digits = value.replaceAll(RegExp(r'\D'), '');
+    if (!RegExp(r'^[+0-9().\-\s]+$').hasMatch(value) ||
+        digits.length < 7 ||
+        digits.length > 15) {
+      return 'Check the phone number; use 7 to 15 digits.';
+    }
+  }
+  if (field.endsWith('_date') || field == 'date_of_birth') {
+    if (!RegExp(r'^\d{4}-\d{2}-\d{2}$').hasMatch(value)) {
+      return 'Enter a date as YYYY-MM-DD. Dates are not auto-corrected.';
+    }
+    final parsed = DateTime.tryParse(value);
+    if (parsed == null || parsed.toIso8601String().substring(0, 10) != value) {
+      return 'Enter a real calendar date as YYYY-MM-DD.';
+    }
+  }
+  return null;
+}
 
 Widget _loadingList(String message, {int count = 3}) => Padding(
   padding: const EdgeInsets.all(AppSpacing.x4),
@@ -94,83 +135,177 @@ Future<Map<String, dynamic>?> _editReviewFields(
   required String title,
   Set<String> lowConfidence = const {},
   Map<String, double> confidence = const {},
+  Map<String, String> fieldWarnings = const {},
+  String? Function(String field, String value)? validateField,
+  List<Map<String, dynamic>> ocrLines = const [],
 }) async {
   final controllers = <String, TextEditingController>{
     for (final entry in values.entries)
       entry.key: TextEditingController(
-        text: entry.value is String || entry.value is num || entry.value is bool
+        text: entry.value == null
+            ? ''
+            : entry.value is String || entry.value is num || entry.value is bool
             ? _text(entry.value)
             : jsonEncode(entry.value),
       ),
   };
+  bool isLowConfidence(String field) => lowConfidence.any(
+    (candidate) => candidate == field || candidate.startsWith('$field.'),
+  );
+  final fieldErrors = <String, String>{};
   final result = await showGlassBottomSheet<Map<String, dynamic>>(
     context,
-    child: SizedBox(
-      height: MediaQuery.sizeOf(context).height * 0.78,
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.start,
-        children: [
-          Text(title, style: Theme.of(context).textTheme.titleLarge),
-          const SizedBox(height: AppSpacing.x2),
-          const Text('Review and edit every extracted field before saving.'),
-          const SizedBox(height: AppSpacing.x3),
-          Expanded(
-            child: ListView(
-              children: [
-                for (final entry in controllers.entries) ...[
-                  if (lowConfidence.contains(entry.key))
-                    GlassChip(
-                      label:
-                          'Review carefully${confidence[entry.key] == null ? '' : ' • ${(confidence[entry.key]! * 100).round()}% confidence'}',
-                      icon: AppIcons.warning,
+    child: StatefulBuilder(
+      builder: (context, setDialogState) => SizedBox(
+        height: MediaQuery.sizeOf(context).height * 0.78,
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Text(title, style: Theme.of(context).textTheme.titleLarge),
+            const SizedBox(height: AppSpacing.x2),
+            const Text('Review and edit every extracted field before saving.'),
+            const SizedBox(height: AppSpacing.x3),
+            Expanded(
+              child: ListView(
+                children: [
+                  for (final entry in controllers.entries) ...[
+                    if (isLowConfidence(entry.key))
+                      GlassChip(
+                        label:
+                            'Review carefully${confidence[entry.key] == null ? '' : ' • ${(confidence[entry.key]! * 100).round()}% confidence'}',
+                        icon: AppIcons.warning,
+                      ),
+                    if (fieldWarnings[entry.key] != null)
+                      Padding(
+                        padding: const EdgeInsets.only(bottom: AppSpacing.x2),
+                        child: Row(
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          children: [
+                            Icon(
+                              AppIcons.warning,
+                              size: 18,
+                              color: context.appPalette.warning,
+                            ),
+                            const SizedBox(width: AppSpacing.x2),
+                            Expanded(
+                              child: Text(
+                                fieldWarnings[entry.key]!,
+                                style: Theme.of(context).textTheme.bodySmall
+                                    ?.copyWith(
+                                      color: context.appPalette.warning,
+                                    ),
+                              ),
+                            ),
+                          ],
+                        ),
+                      ),
+                    const SizedBox(height: AppSpacing.x1),
+                    GlassTextField(
+                      controller: entry.value,
+                      labelText: entry.key.replaceAll('_', ' '),
+                      maxLines: entry.value.text.length > 70 ? 3 : 1,
+                      errorText:
+                          fieldErrors[entry.key] ??
+                          (isLowConfidence(entry.key)
+                              ? 'Low confidence'
+                              : null),
                     ),
-                  const SizedBox(height: AppSpacing.x1),
-                  GlassTextField(
-                    controller: entry.value,
-                    labelText: entry.key.replaceAll('_', ' '),
-                    maxLines: entry.value.text.length > 70 ? 3 : 1,
-                    errorText: lowConfidence.contains(entry.key)
-                        ? 'Low confidence'
-                        : null,
-                  ),
-                  const SizedBox(height: AppSpacing.x3),
+                    const SizedBox(height: AppSpacing.x3),
+                  ],
+                  if (ocrLines.isNotEmpty) ...[
+                    Text(
+                      'OCR lines — highlighted lines need checking',
+                      style: Theme.of(context).textTheme.titleSmall,
+                    ),
+                    const SizedBox(height: AppSpacing.x2),
+                    for (final line in ocrLines)
+                      Builder(
+                        builder: (context) {
+                          final rawScore = line['confidence'];
+                          final score = rawScore is num
+                              ? rawScore.toDouble()
+                              : 0.0;
+                          final low =
+                              line['low_confidence'] == true || score < 0.75;
+                          return Container(
+                            margin: const EdgeInsets.only(
+                              bottom: AppSpacing.x2,
+                            ),
+                            padding: const EdgeInsets.all(AppSpacing.x2),
+                            decoration: BoxDecoration(
+                              color: low
+                                  ? context.appPalette.warning.withValues(
+                                      alpha: 0.14,
+                                    )
+                                  : null,
+                              borderRadius: BorderRadius.circular(12),
+                            ),
+                            child: Row(
+                              children: [
+                                Expanded(child: Text(_text(line['text']))),
+                                const SizedBox(width: AppSpacing.x2),
+                                Text('${(score * 100).round()}%'),
+                              ],
+                            ),
+                          );
+                        },
+                      ),
+                  ],
                 ],
-              ],
-            ),
-          ),
-          Wrap(
-            alignment: WrapAlignment.end,
-            spacing: AppSpacing.x2,
-            runSpacing: AppSpacing.x2,
-            children: [
-              TextButton(
-                onPressed: () => Navigator.of(context).pop(),
-                child: const Text('Cancel'),
               ),
-              const SizedBox(width: AppSpacing.x2),
-              FilledButton(
-                onPressed: () {
-                  final reviewed = <String, dynamic>{};
-                  for (final entry in controllers.entries) {
-                    final source = values[entry.key];
-                    final value = entry.value.text.trim();
-                    if (source is Map || source is List) {
-                      try {
-                        reviewed[entry.key] = jsonDecode(value);
-                      } on FormatException {
+            ),
+            Wrap(
+              alignment: WrapAlignment.end,
+              spacing: AppSpacing.x2,
+              runSpacing: AppSpacing.x2,
+              children: [
+                TextButton(
+                  onPressed: () => Navigator.of(context).pop(),
+                  child: const Text('Cancel'),
+                ),
+                const SizedBox(width: AppSpacing.x2),
+                FilledButton(
+                  onPressed: () {
+                    final errors = <String, String>{};
+                    if (validateField != null) {
+                      for (final entry in controllers.entries) {
+                        final error = validateField(
+                          entry.key,
+                          entry.value.text,
+                        );
+                        if (error != null) errors[entry.key] = error;
+                      }
+                    }
+                    if (errors.isNotEmpty) {
+                      setDialogState(() {
+                        fieldErrors
+                          ..clear()
+                          ..addAll(errors);
+                      });
+                      return;
+                    }
+                    final reviewed = <String, dynamic>{};
+                    for (final entry in controllers.entries) {
+                      final source = values[entry.key];
+                      final value = entry.value.text;
+                      if (source is Map || source is List) {
+                        try {
+                          reviewed[entry.key] = jsonDecode(value);
+                        } on FormatException {
+                          reviewed[entry.key] = value;
+                        }
+                      } else {
                         reviewed[entry.key] = value;
                       }
-                    } else {
-                      reviewed[entry.key] = value;
                     }
-                  }
-                  Navigator.of(context).pop(reviewed);
-                },
-                child: const Text('Continue to confirmation'),
-              ),
-            ],
-          ),
-        ],
+                    Navigator.of(context).pop(reviewed);
+                  },
+                  child: const Text('Continue to confirmation'),
+                ),
+              ],
+            ),
+          ],
+        ),
       ),
     ),
   );
@@ -197,7 +332,13 @@ Widget _buildDisclaimer(BuildContext context, String text) => GlassContainer(
 
 class AiPhase7Hub extends StatefulWidget {
   final AiWorkspaceApi api;
-  const AiPhase7Hub({super.key, this.api = const DjangoAiWorkspaceApi()});
+  final ValueChanged<VoiceNavigationIntent>? onNavigate;
+
+  const AiPhase7Hub({
+    super.key,
+    this.api = const DjangoAiWorkspaceApi(),
+    this.onNavigate,
+  });
 
   @override
   State<AiPhase7Hub> createState() => _AiPhase7HubState();
@@ -215,9 +356,9 @@ class _AiPhase7HubState extends State<AiPhase7Hub> {
       GlassNavDestination(icon: AppIcons.voice, label: 'Voice'),
     ];
     final content = switch (_tab) {
-      1 => AiAssistantScreen(api: widget.api),
+      1 => AiAssistantScreen(api: widget.api, onNavigate: widget.onNavigate),
       2 => AiReportsScreen(api: widget.api),
-      3 => VoiceAssistantScreen(api: widget.api),
+      3 => VoiceAssistantScreen(api: widget.api, onNavigate: widget.onNavigate),
       _ => _workspaceGrid(),
     };
     final transitionedContent = MediaQuery.disableAnimationsOf(context)
@@ -390,7 +531,13 @@ class _WorkspaceItem {
 
 class AiAssistantScreen extends StatefulWidget {
   final AiWorkspaceApi api;
-  const AiAssistantScreen({super.key, this.api = const DjangoAiWorkspaceApi()});
+  final ValueChanged<VoiceNavigationIntent>? onNavigate;
+
+  const AiAssistantScreen({
+    super.key,
+    this.api = const DjangoAiWorkspaceApi(),
+    this.onNavigate,
+  });
 
   @override
   State<AiAssistantScreen> createState() => _AiAssistantScreenState();
@@ -699,7 +846,25 @@ class _AiAssistantScreenState extends State<AiAssistantScreen> {
               IconButton(
                 tooltip: 'Open Voice Assistant',
                 onPressed: () => Navigator.of(context).push(
-                  _aiSharedAxisRoute(VoiceAssistantScreen(api: widget.api)),
+                  _aiSharedAxisRoute(
+                    VoiceAssistantScreen(
+                      api: widget.api,
+                      onNavigate: widget.onNavigate == null
+                          ? null
+                          : (intent) {
+                              voiceNavigationDebugLog(
+                                'AI Assistant forwarding ${intent.action.name} to dashboard',
+                              );
+                              widget.onNavigate!(intent);
+                              if (Navigator.of(context).canPop()) {
+                                voiceNavigationDebugLog(
+                                  'closing Voice Assistant route after dashboard callback',
+                                );
+                                Navigator.of(context).pop();
+                              }
+                            },
+                    ),
+                  ),
                 ),
                 icon: Icon(AppIcons.voice),
               ),
@@ -1143,6 +1308,10 @@ class DocumentScannerScreen extends StatefulWidget {
 }
 
 class _DocumentScannerScreenState extends State<DocumentScannerScreen> {
+  static const _maxUploadBytes = 8 * 1024 * 1024;
+  static const _scanPollInterval = Duration(seconds: 2);
+  static const _scanPollLimit = Duration(minutes: 7);
+
   bool _loading = false;
   Object? _error;
   String _type = 'visiting_card';
@@ -1150,20 +1319,66 @@ class _DocumentScannerScreenState extends State<DocumentScannerScreen> {
   int? _scanId;
   String? _fileName;
 
+  bool get _supportsImageCropper =>
+      !kIsWeb &&
+      (defaultTargetPlatform == TargetPlatform.android ||
+          defaultTargetPlatform == TargetPlatform.iOS);
+
+  Future<CroppedFile?> _cropImage(String path) => ImageCropper().cropImage(
+    sourcePath: path,
+    compressFormat: ImageCompressFormat.jpg,
+    compressQuality: 100,
+    uiSettings: [
+      if (defaultTargetPlatform == TargetPlatform.android)
+        AndroidUiSettings(
+          toolbarTitle: 'Crop & rotate',
+          toolbarColor: Theme.of(context).colorScheme.surface,
+          toolbarWidgetColor: Theme.of(context).colorScheme.onSurface,
+          lockAspectRatio: false,
+        ),
+      if (defaultTargetPlatform == TargetPlatform.iOS)
+        IOSUiSettings(title: 'Crop & rotate'),
+    ],
+  );
+
   Future<void> _chooseFile() async {
     try {
       final result = await FilePicker.pickFiles(
         type: FileType.custom,
         allowedExtensions: ['jpg', 'jpeg', 'png', 'pdf'],
-        withData: true,
+        withReadStream: true,
       );
       if (result == null || result.files.isEmpty) return;
       final file = result.files.single;
-      final bytes = file.bytes;
+      if (file.size > _maxUploadBytes) {
+        throw StateError('The selected file is too large (maximum 8 MB).');
+      }
+      var bytes = file.bytes;
+      if (bytes == null && file.readStream != null) {
+        final builder = BytesBuilder(copy: false);
+        await for (final chunk in file.readStream!) {
+          builder.add(chunk);
+        }
+        bytes = builder.takeBytes();
+      }
       if (bytes == null) {
         throw StateError('The selected file could not be read.');
       }
-      await _scan(bytes, file.name);
+      var fileName = file.name;
+      final extension = file.name.split('.').last.toLowerCase();
+      if (!{'jpg', 'jpeg', 'png', 'pdf'}.contains(extension)) {
+        throw StateError('Unsupported file. Choose a JPG, PNG, or PDF.');
+      }
+      if (extension != 'pdf' && _supportsImageCropper && file.path != null) {
+        final cropped = await _cropImage(file.path!);
+        if (cropped == null) return;
+        bytes = await cropped.readAsBytes();
+        fileName = '${file.name.split('.').first}.jpg';
+      }
+      if (bytes.length > _maxUploadBytes) {
+        throw StateError('The selected file is too large (maximum 8 MB).');
+      }
+      await _scan(bytes, fileName);
     } catch (error) {
       if (mounted) setState(() => _error = error);
     }
@@ -1173,16 +1388,83 @@ class _DocumentScannerScreenState extends State<DocumentScannerScreen> {
     try {
       final image = await ImagePicker().pickImage(
         source: source,
-        imageQuality: 88,
+        imageQuality: 100,
       );
       if (image == null) return;
-      await _scan(await image.readAsBytes(), image.name);
+      if (!_supportsImageCropper && await image.length() > _maxUploadBytes) {
+        throw StateError('The image is too large (maximum 8 MB).');
+      }
+      final cropped = _supportsImageCropper
+          ? await _cropImage(image.path)
+          : null;
+      if (_supportsImageCropper && cropped == null) return;
+      final bytes = cropped == null
+          ? await image.readAsBytes()
+          : await cropped.readAsBytes();
+      if (bytes.length > _maxUploadBytes) {
+        throw StateError('The image is too large (maximum 8 MB).');
+      }
+      final fileName = cropped == null
+          ? image.name
+          : '${image.name.split('.').first}.jpg';
+      await _scan(bytes, fileName);
     } catch (error) {
       if (mounted) setState(() => _error = error);
     }
   }
 
+  Future<Map<String, dynamic>> _waitForScan(
+    Map<String, dynamic> response,
+  ) async {
+    if (response['status'] != 'scanning') return response;
+    final scanId = int.tryParse(_text(response['scan_id']));
+    if (scanId == null) {
+      throw StateError('The server did not return a valid scan ID.');
+    }
+
+    final deadline = DateTime.now().add(_scanPollLimit);
+    while (DateTime.now().isBefore(deadline)) {
+      await Future<void>.delayed(_scanPollInterval);
+      if (!mounted) return response;
+      final status = await widget.api.documentScanStatus(scanId);
+      switch (_text(status['status'])) {
+        case 'draft':
+          return status;
+        case 'failed':
+          throw StateError(
+            _text(status['detail']).isEmpty
+                ? 'The server could not process this document. Try another image or PDF.'
+                : _text(status['detail']),
+          );
+        case 'scanning':
+          break;
+        default:
+          throw StateError('The scan returned an unexpected server status.');
+      }
+    }
+    throw TimeoutException(
+      'The document scan is taking too long. Retry or choose another file.',
+    );
+  }
+
   Future<void> _scan(Uint8List bytes, String fileName) async {
+    if (!mounted) return;
+    final extension = fileName.split('.').last.toLowerCase();
+    if (!{'jpg', 'jpeg', 'png', 'pdf'}.contains(extension)) {
+      setState(
+        () =>
+            _error = StateError('Unsupported file. Choose a JPG, PNG, or PDF.'),
+      );
+      return;
+    }
+    if (bytes.length > _maxUploadBytes) {
+      setState(
+        () => _error = StateError(
+          'The selected file is too large (maximum 8 MB).',
+        ),
+      );
+      return;
+    }
     setState(() {
       _loading = true;
       _error = null;
@@ -1190,12 +1472,14 @@ class _DocumentScannerScreenState extends State<DocumentScannerScreen> {
       _fileName = fileName;
     });
     try {
-      final result = await widget.api.scanDocument(
+      final accepted = await widget.api.scanDocument(
         bytes: bytes,
         fileName: fileName,
         documentType: _type,
       );
-      if (result['status'] != 'draft' || result['scan_id'] == null) {
+      final result = await _waitForScan(accepted);
+      final scanId = int.tryParse(_text(result['scan_id']));
+      if (result['status'] != 'draft' || scanId == null) {
         throw StateError(
           _text(result['detail']).isEmpty
               ? 'The scan did not return a reviewable draft.'
@@ -1205,9 +1489,13 @@ class _DocumentScannerScreenState extends State<DocumentScannerScreen> {
       if (mounted) {
         setState(() {
           _result = result;
-          _scanId = int.tryParse(_text(result['scan_id']));
+          _scanId = scanId;
           _loading = false;
         });
+      }
+      if (mounted) {
+        final chooseAnother = await _askForRetakeIfNeeded(result);
+        if (mounted && !chooseAnother) await _reviewAndSave();
       }
     } catch (error) {
       if (mounted) {
@@ -1219,23 +1507,69 @@ class _DocumentScannerScreenState extends State<DocumentScannerScreen> {
     }
   }
 
+  Future<bool> _askForRetakeIfNeeded(Map<String, dynamic> result) async {
+    final warnings = _list(result['warnings']).map(_text).toSet();
+    final reasons = <String>[
+      if (warnings.contains('image_blurry') ||
+          warnings.contains('blurry_or_low_quality_image'))
+        'The text may be blurry or difficult to read.',
+      if (warnings.contains('image_too_dark')) 'The image may be too dark.',
+      if (warnings.contains('image_too_small'))
+        'The image may be too small to read clearly.',
+    ];
+    if (reasons.isEmpty || !mounted) return false;
+
+    final chooseAnother = await showGlassDialog<bool>(
+      context,
+      title: 'Check image quality',
+      content: Text(
+        '${reasons.join('\n')}\n\nRetake or choose another file for better results, or review this scan anyway.',
+      ),
+      actions: [
+        TextButton(
+          onPressed: () => Navigator.of(context).pop(false),
+          child: const Text('Review anyway'),
+        ),
+        const SizedBox(width: AppSpacing.x2),
+        FilledButton(
+          onPressed: () => Navigator.of(context).pop(true),
+          child: const Text('Choose another'),
+        ),
+      ],
+    );
+    if (chooseAnother == true && mounted) {
+      await _chooseFile();
+      return true;
+    }
+    return false;
+  }
+
   Future<void> _reviewAndSave() async {
     final result = _result;
     final scanId = _scanId;
     if (result == null || scanId == null) return;
     final fields = _map(result['data']);
     final confidenceRaw = _map(result['field_confidence']);
-    final confidence = <String, double>{
-      for (final entry in confidenceRaw.entries)
-        entry.key: (entry.value as num).toDouble(),
-    };
+    final confidence = <String, double>{};
+    for (final entry in confidenceRaw.entries) {
+      if (entry.value is num) {
+        confidence[entry.key] = (entry.value as num).toDouble();
+      }
+    }
     final low = _list(result['low_confidence_fields']).map(_text).toSet();
+    final fieldWarnings = {
+      for (final entry in _map(result['field_warnings']).entries)
+        entry.key: _text(entry.value),
+    };
     final reviewed = await _editReviewFields(
       context,
       fields,
       title: 'Review extracted fields',
       lowConfidence: low,
       confidence: confidence,
+      fieldWarnings: fieldWarnings,
+      validateField: _documentReviewFieldError,
+      ocrLines: _list(_map(result['ocr'])['lines']).map(_map).toList(),
     );
     if (reviewed == null || !mounted) return;
 
@@ -1328,6 +1662,9 @@ class _DocumentScannerScreenState extends State<DocumentScannerScreen> {
         body: _errorView(_error!, _retry),
       );
     }
+    final ocr = _map(_result?['ocr']);
+    final ocrLines = _list(ocr['lines']).map(_map).toList();
+    final averageConfidence = ocr['average_confidence'];
     return ScreenScaffold(
       title: 'Document Scanner',
       body: Column(
@@ -1412,13 +1749,68 @@ class _DocumentScannerScreenState extends State<DocumentScannerScreen> {
               title: 'Scan draft ready',
               subtitle: _fileName,
               trailing: GlassBadge(
-                text:
-                    '${((_map(_result!['ocr'])['average_confidence'] as num?)?.toDouble() ?? 0) * 100 ~/ 1}%',
+                text: averageConfidence is num
+                    ? '${(averageConfidence * 100).round()}%'
+                    : '—',
               ),
             ),
             const SizedBox(height: AppSpacing.x3),
+            if (ocrLines.isNotEmpty) ...[
+              Text(
+                'OCR text — highlighted lines need checking',
+                style: Theme.of(context).textTheme.titleSmall,
+              ),
+              const SizedBox(height: AppSpacing.x2),
+              GlassContainer(
+                blurSigma: 0,
+                padding: const EdgeInsets.all(AppSpacing.x3),
+                child: SizedBox(
+                  height: 220,
+                  child: ListView.separated(
+                    itemCount: ocrLines.length,
+                    separatorBuilder: (_, _) =>
+                        const SizedBox(height: AppSpacing.x2),
+                    itemBuilder: (context, index) {
+                      final line = ocrLines[index];
+                      final rawScore = line['confidence'];
+                      final score = rawScore is num ? rawScore.toDouble() : 0.0;
+                      final lowConfidence =
+                          line['low_confidence'] == true || score < 0.75;
+                      return Container(
+                        padding: const EdgeInsets.all(AppSpacing.x2),
+                        decoration: BoxDecoration(
+                          color: lowConfidence
+                              ? context.appPalette.warning.withValues(
+                                  alpha: 0.14,
+                                )
+                              : null,
+                          borderRadius: BorderRadius.circular(12),
+                        ),
+                        child: Row(
+                          children: [
+                            Expanded(
+                              child: Text(
+                                _text(line['text']),
+                                style: TextStyle(
+                                  color: lowConfidence
+                                      ? context.appPalette.warning
+                                      : null,
+                                ),
+                              ),
+                            ),
+                            const SizedBox(width: AppSpacing.x2),
+                            Text('${(score * 100).round()}%'),
+                          ],
+                        ),
+                      );
+                    },
+                  ),
+                ),
+              ),
+              const SizedBox(height: AppSpacing.x3),
+            ],
             GlassButton(
-              label: 'Review extracted fields',
+              label: 'Review & edit extracted fields',
               icon: AppIcons.edit,
               onPressed: _reviewAndSave,
             ),
@@ -2167,9 +2559,12 @@ class _Lead {
 
 class VoiceAssistantScreen extends StatefulWidget {
   final AiWorkspaceApi api;
+  final ValueChanged<VoiceNavigationIntent>? onNavigate;
+
   const VoiceAssistantScreen({
     super.key,
     this.api = const DjangoAiWorkspaceApi(),
+    this.onNavigate,
   });
 
   @override
@@ -2177,93 +2572,381 @@ class VoiceAssistantScreen extends StatefulWidget {
 }
 
 class _VoiceAssistantScreenState extends State<VoiceAssistantScreen> {
-  final _speech = stt.SpeechToText();
+  static const _recordingLimit = Duration(seconds: 60);
+  static const _recordConfig = RecordConfig(
+    encoder: AudioEncoder.pcm16bits,
+    sampleRate: 16000,
+    numChannels: 1,
+    noiseSuppress: true,
+    echoCancel: true,
+    autoGain: true,
+  );
+
+  late final _recorder = AudioRecorder();
+  late final _tts = FlutterTts();
+  final _activityDetector = VoiceActivitySilenceDetector();
   final _transcript = TextEditingController();
+  BytesBuilder _pcm = BytesBuilder(copy: false);
+  StreamSubscription<Uint8List>? _audioSubscription;
+  Completer<void>? _streamDone;
+  Timer? _recordingTimer;
   bool _listening = false;
-  bool _loading = false;
-  String _language = 'auto';
+  bool _processing = false;
+  bool _speaking = false;
+  bool _recorderUsed = false;
+  bool _ttsUsed = false;
   Object? _error;
+  String _status = 'Tap the microphone once, speak, then pause.';
+  VoidCallback _retryAction = () {};
   Map<String, dynamic>? _proposal;
+  String _nameMatchTranscript = '';
+  List<Map<String, dynamic>> _nameMatches = [];
+  bool _nameMatchesResolved = true;
+  VoiceNavigationMatch? _navigationMatch;
+  String _speechLanguage = 'en';
 
   @override
   void dispose() {
-    _speech.cancel();
+    _recordingTimer?.cancel();
+    _activityDetector.dispose();
+    _audioSubscription?.cancel();
+    unawaited(_releaseResources());
     _transcript.dispose();
     super.dispose();
   }
 
+  Future<void> _releaseResources() async {
+    if (_recorderUsed) {
+      if (await _recorder.isRecording()) await _recorder.cancel();
+      await _audioSubscription?.cancel();
+      await _recorder.dispose();
+    }
+    if (_ttsUsed) await _tts.stop();
+  }
+
   Future<void> _toggleMic() async {
-    if (_listening) {
-      await _speech.stop();
-      if (mounted) setState(() => _listening = false);
+    if (_speaking) {
+      setState(() => _status = 'Wait until the assistant finishes speaking.');
       return;
     }
+    if (_listening) {
+      await _stopAndTranscribe();
+      return;
+    }
+
+    await _startRecording();
+  }
+
+  Future<void> _startRecording() async {
+    if (_speaking) {
+      setState(() => _status = 'Wait until the assistant finishes speaking.');
+      return;
+    }
+    setState(() {
+      _processing = true;
+      _error = null;
+      _proposal = null;
+      _nameMatchTranscript = '';
+      _nameMatches = [];
+      _nameMatchesResolved = true;
+      _navigationMatch = null;
+      _status = 'Requesting microphone access...';
+    });
     try {
-      final available = await _speech.initialize(
-        onError: (error) {
-          if (mounted) setState(() => _error = StateError(error.errorMsg));
-        },
-      );
-      if (!available) {
+      _recorderUsed = true;
+      if (!await _recorder.hasPermission()) {
         throw StateError(
-          'Microphone or speech recognition permission is unavailable. Check app permissions.',
+          'Microphone permission is unavailable. Check app permissions.',
         );
       }
-      if (mounted) {
-        setState(() {
-          _listening = true;
-          _error = null;
-        });
-      }
-      await _speech.listen(
-        listenOptions: stt.SpeechListenOptions(
-          localeId: _language == 'ta'
-              ? 'ta_IN'
-              : _language == 'en'
-              ? 'en_IN'
-              : 'en_IN',
-        ),
-        onResult: (result) {
-          if (mounted) {
-            setState(() => _transcript.text = result.recognizedWords);
-          }
+      _activityDetector.reset();
+      _pcm = BytesBuilder(copy: false);
+      _transcript.clear();
+      final done = Completer<void>();
+      _streamDone = done;
+      final stream = await _recorder.startStream(_recordConfig);
+      _audioSubscription = stream.listen(
+        (frame) {
+          _pcm.add(frame);
+          _activityDetector.addPcm16Frame(frame, _stopAfterSilence);
+        },
+        onError: (Object error, StackTrace stackTrace) {
+          unawaited(_handleRecordingError(error));
+        },
+        onDone: () {
+          if (!done.isCompleted) done.complete();
         },
       );
+      if (!mounted) {
+        await _recorder.cancel();
+        return;
+      }
+      setState(() {
+        _listening = true;
+        _processing = false;
+        _status = 'Listening. I will stop after 1.5 seconds of silence.';
+      });
+      _recordingTimer = Timer(_recordingLimit, _stopAtRecordingLimit);
     } catch (error) {
+      Object failure = error;
+      try {
+        if (_recorderUsed && await _recorder.isRecording()) {
+          await _recorder.cancel();
+        }
+      } on Exception catch (cleanupError) {
+        failure = StateError('$error; recording cleanup failed: $cleanupError');
+      }
       if (mounted) {
         setState(() {
-          _error = error;
+          _error = failure;
+          _retryAction = _startRecording;
           _listening = false;
+          _processing = false;
+          _status = 'Could not start recording.';
         });
       }
     }
   }
 
-  Future<void> _propose() async {
-    if (_transcript.text.trim().isEmpty) return;
+  void _stopAfterSilence() {
+    voiceNavigationDebugLog(
+      'speech silence threshold reached; stopping recorder',
+    );
+    unawaited(_stopAndTranscribe());
+  }
+
+  void _stopAtRecordingLimit() {
+    voiceNavigationDebugLog(
+      '60-second recording limit reached; stopping recorder',
+    );
+    unawaited(_stopAndTranscribe());
+  }
+
+  Future<void> _handleRecordingError(Object error) async {
+    _recordingTimer?.cancel();
+    _activityDetector.reset();
+    try {
+      await _recorder.cancel();
+    } on Exception catch (cleanupError) {
+      error = StateError('$error; recording cleanup failed: $cleanupError');
+    }
+    if (mounted) {
+      setState(() {
+        _error = error;
+        _retryAction = _startRecording;
+        _listening = false;
+        _processing = false;
+        _status = 'Recording failed.';
+      });
+    }
+  }
+
+  Future<void> _stopAndTranscribe() async {
+    if (!_listening) return;
+    _recordingTimer?.cancel();
+    _activityDetector.reset();
     setState(() {
-      _loading = true;
+      _listening = false;
+      _processing = true;
       _error = null;
-      _proposal = null;
+      _status = 'Processing audio...';
     });
     try {
-      final proposal = await widget.api.voiceCommand(
-        _transcript.text.trim(),
-        _language,
+      await _recorder.stop();
+      await _streamDone?.future;
+      await _audioSubscription?.cancel();
+      _audioSubscription = null;
+
+      final pcm = _pcm.takeBytes();
+      if (pcm.isEmpty) {
+        throw StateError('No speech detected. Please speak and try again.');
+      }
+      voiceNavigationDebugLog(
+        'sending audio for transcription; language=$_speechLanguage',
+      );
+      final result = await widget.api.transcribeVoice(
+        bytes: pcm16ToWav(pcm),
+        fileName: 'voice.wav',
+        language: _speechLanguage,
+      );
+      final recognizedText = _text(result['text']).trim();
+      if (recognizedText.isEmpty) {
+        throw StateError('No speech detected. Please repeat your request.');
+      }
+      voiceNavigationDebugLog(
+        'transcription complete; language=$_speechLanguage, characters=${recognizedText.length}',
+      );
+      final nameMatches = _list(
+        result['name_matches'],
+      ).whereType<Map>().map(_map).toList();
+      if (!mounted) return;
+      setState(() {
+        _transcript.text = recognizedText;
+        _nameMatchTranscript = recognizedText;
+        _nameMatches = nameMatches;
+        _nameMatchesResolved = nameMatches.isEmpty;
+        _processing = false;
+        _status = nameMatches.isEmpty
+            ? 'Speech recognized. Review the transcript below.'
+            : 'Possible record names found. Resolve each before continuing.';
+      });
+      _routeRecognizedNavigation(recognizedText);
+    } catch (error) {
+      voiceNavigationDebugLog(
+        'transcription failed; errorType=${error.runtimeType}',
       );
       if (mounted) {
         setState(() {
-          _proposal = proposal;
-          _loading = false;
+          _error = error;
+          _retryAction = _startRecording;
+          _processing = false;
+          _status = 'Could not transcribe the recording.';
         });
       }
+    }
+  }
+
+  void _onTranscriptChanged(String text) {
+    setState(() {
+      _nameMatchTranscript = text;
+      _nameMatches = [];
+      _nameMatchesResolved = true;
+      _navigationMatch = null;
+    });
+  }
+
+  bool _routeRecognizedNavigation(String text) {
+    final isStaff = ApiService.isStaff;
+    final isAdmin = ApiService.isAdmin;
+    final match = VoiceNavigationMatcher.match(
+      text,
+      isStaff: isStaff,
+      isAdmin: isAdmin,
+      language: _speechLanguage,
+    );
+    voiceNavigationDebugLog(
+      'intent match status=${match.status.name}, action=${match.intent?.action.name ?? 'none'}',
+    );
+    voiceNavigationDebugLog(
+      'permission check staff=$isStaff, admin=$isAdmin, result=${match.status == VoiceNavigationStatus.denied
+          ? 'denied'
+          : match.status == VoiceNavigationStatus.matched
+          ? 'allowed'
+          : 'not-applicable'}',
+    );
+    if (match.status == VoiceNavigationStatus.notNavigation) return false;
+
+    setState(() {
+      _navigationMatch = match;
+      _processing = false;
+      _status = switch (match.status) {
+        VoiceNavigationStatus.matched =>
+          'Command understood: ${match.intent?.understoodCommand ?? 'Navigation'}',
+        VoiceNavigationStatus.unclear =>
+          'Command unclear. Choose from the supported options.',
+        VoiceNavigationStatus.denied =>
+          'Voice navigation is not available for this account role.',
+        VoiceNavigationStatus.notNavigation => _status,
+      };
+    });
+
+    final intent = match.intent;
+    if (match.status != VoiceNavigationStatus.matched || intent == null) {
+      return true;
+    }
+    final onNavigate = widget.onNavigate;
+    if (onNavigate == null) {
+      voiceNavigationDebugLog('navigation callback missing; staying on Voice');
+      return true;
+    }
+    voiceNavigationDebugLog(
+      'invoking navigation callback for ${intent.action.name}',
+    );
+    onNavigate(intent);
+    return true;
+  }
+
+  void _submitTranscript(String text) {
+    if (_processing || _listening || text.trim().isEmpty) return;
+    voiceNavigationDebugLog('transcript submitted for local intent matching');
+    _routeRecognizedNavigation(text.trim());
+  }
+
+  void _onNameMatchesResolved(String text) {
+    if (!mounted) return;
+    setState(() {
+      _transcript.value = TextEditingValue(
+        text: text,
+        selection: TextSelection.collapsed(offset: text.length),
+      );
+      _nameMatchesResolved = true;
+      _status = 'Name selections applied. Review the transcript below.';
+    });
+  }
+
+  Future<void> _propose() async {
+    if (_processing ||
+        !_nameMatchesResolved ||
+        _transcript.text.trim().isEmpty) {
+      return;
+    }
+    setState(() {
+      _processing = true;
+      _error = null;
+      _proposal = null;
+      _status = 'Processing the recognized text...';
+    });
+    if (_routeRecognizedNavigation(_transcript.text.trim())) return;
+    try {
+      final proposal = await widget.api.voiceCommand(
+        _transcript.text.trim(),
+        _speechLanguage,
+      );
+      if (!mounted) return;
+      setState(() {
+        _proposal = proposal;
+        _navigationMatch = null;
+        _processing = false;
+        _status = 'Review the response or proposed action below.';
+      });
+      final action = _map(proposal['proposed_action']);
+      final reply = _text(action['reply']).trim();
+      if (reply.isNotEmpty) unawaited(_speakReply(reply));
     } catch (error) {
       if (mounted) {
         setState(() {
           _error = error;
-          _loading = false;
+          _retryAction = _propose;
+          _processing = false;
+          _status = 'Could not process the recognized text.';
         });
       }
+    }
+  }
+
+  Future<void> _speakReply(String reply) async {
+    if (_listening) return;
+    _speaking = true;
+    if (mounted) {
+      setState(() => _status = 'Speaking the response...');
+    }
+    try {
+      _ttsUsed = true;
+      await _tts.awaitSpeakCompletion(true);
+      await _tts.setLanguage(_speechLanguage == 'ta' ? 'en-IN' : 'en-US');
+      await _tts.speak(reply);
+    } on Exception catch (error) {
+      if (mounted) {
+        setState(() {
+          _error = StateError(
+            'Reply is visible, but speech playback failed: $error',
+          );
+          _retryAction = () => _speakReply(reply);
+          _status = 'Reply is ready; speech playback failed.';
+        });
+      }
+    } finally {
+      _speaking = false;
     }
   }
 
@@ -2292,8 +2975,9 @@ class _VoiceAssistantScreenState extends State<VoiceAssistantScreen> {
     );
     if (!confirmed || !mounted) return;
     setState(() {
-      _loading = true;
+      _processing = true;
       _error = null;
+      _status = 'Saving the confirmed customer...';
     });
     try {
       await widget.api.confirmVoice(draftId, reviewed);
@@ -2301,7 +2985,8 @@ class _VoiceAssistantScreenState extends State<VoiceAssistantScreen> {
         setState(() {
           _proposal = null;
           _transcript.clear();
-          _loading = false;
+          _processing = false;
+          _status = 'Customer saved after confirmation.';
         });
         showGlassSnackbar(
           context,
@@ -2313,7 +2998,9 @@ class _VoiceAssistantScreenState extends State<VoiceAssistantScreen> {
       if (mounted) {
         setState(() {
           _error = error;
-          _loading = false;
+          _retryAction = _confirmCustomerDraft;
+          _processing = false;
+          _status = 'Could not save the confirmed customer.';
         });
       }
     }
@@ -2321,53 +3008,97 @@ class _VoiceAssistantScreenState extends State<VoiceAssistantScreen> {
 
   @override
   Widget build(BuildContext context) {
-    if (_loading) {
-      return ScreenScaffold(
-        title: 'Voice Assistant',
-        body: _loadingList('Preparing a proposed voice action...'),
-      );
-    }
-    if (_error != null && _proposal == null) {
-      return ScreenScaffold(
-        title: 'Voice Assistant',
-        body: _errorView(_error!, _propose),
-      );
-    }
+    final proposal = _proposal;
+    final action = _map(proposal?['proposed_action']);
+    final reply = _text(action['reply']).trim();
     return ScreenScaffold(
       title: 'Voice Assistant',
       body: Column(
         crossAxisAlignment: CrossAxisAlignment.center,
         children: [
-          GlassTabBar(
-            tabs: const ['Auto', 'English', 'தமிழ்'],
-            selectedIndex: ['auto', 'en', 'ta'].indexOf(_language),
-            onSelected: (index) =>
-                setState(() => _language = ['auto', 'en', 'ta'][index]),
+          PulsingMicButton(
+            listening: _listening,
+            onPressed: _processing || _speaking ? () {} : _toggleMic,
           ),
-          const SizedBox(height: AppSpacing.x4),
-          PulsingMicButton(listening: _listening, onPressed: _toggleMic),
           VoiceWaveform(active: _listening),
-          Text(_listening ? 'Listening…' : 'Tap the microphone to speak'),
+          const SizedBox(height: AppSpacing.x2),
+          const Text('Speech language'),
+          IgnorePointer(
+            ignoring: _processing || _listening,
+            child: Opacity(
+              opacity: _processing || _listening ? 0.6 : 1,
+              child: GlassTabBar(
+                tabs: const ['English', 'Tamil / Tanglish'],
+                selectedIndex: _speechLanguage == 'ta' ? 1 : 0,
+                onSelected: (index) {
+                  setState(() => _speechLanguage = index == 0 ? 'en' : 'ta');
+                },
+              ),
+            ),
+          ),
+          Text(_status, textAlign: TextAlign.center),
+          if (_listening)
+            const Text(
+              'Stops after 1.5 seconds of silence; 60 seconds maximum.',
+            ),
+          if (_processing) ...[
+            const SizedBox(height: AppSpacing.x2),
+            const AIProcessingIndicator(label: 'Please wait'),
+          ],
           const SizedBox(height: AppSpacing.x4),
           GlassTextField(
             controller: _transcript,
-            labelText: 'Editable transcript',
-            hintText: 'Speech will appear here; edit before proposing',
+            labelText: 'Recognized text',
+            hintText: _speechLanguage == 'ta'
+                ? 'Tamil or Tanglish speech will appear here; review or edit it.'
+                : 'Your English speech will appear here; review or edit it.',
             maxLines: 4,
+            textInputAction: TextInputAction.done,
+            onChanged: _onTranscriptChanged,
+            onSubmitted: _submitTranscript,
           ),
+          if (_nameMatches.isNotEmpty) ...[
+            const SizedBox(height: AppSpacing.x3),
+            VoiceNameMatchReview(
+              transcript: _nameMatchTranscript,
+              matches: _nameMatches,
+              onResolved: _onNameMatchesResolved,
+            ),
+          ],
           const SizedBox(height: AppSpacing.x3),
           GlassButton(
-            label: 'Analyze transcript',
+            label: 'Analyze recognized text',
             icon: AppIcons.aiAssistant,
-            onPressed: _propose,
+            onPressed:
+                _processing ||
+                    _listening ||
+                    !_nameMatchesResolved ||
+                    _transcript.text.trim().isEmpty
+                ? null
+                : _propose,
           ),
-          if (_proposal == null) ...[
+          if (_error != null) ...[
+            const SizedBox(height: AppSpacing.x3),
+            GlassListTile(
+              leading: AppIcons.warning,
+              title: _safeError(_error!),
+              trailing: IconButton(
+                tooltip: 'Retry',
+                onPressed: _processing ? null : _retryAction,
+                icon: Icon(AppIcons.refresh),
+              ),
+            ),
+          ],
+          if (_navigationMatch != null) ...[
+            const SizedBox(height: AppSpacing.x3),
+            _buildVoiceNavigationFeedback(_navigationMatch!),
+          ] else if (proposal == null) ...[
             const SizedBox(height: AppSpacing.x4),
             EmptyState(
               icon: AppIcons.voice,
               title: 'No proposed action',
               message:
-                  'Transcript stays editable. Database changes require a separate confirmation.',
+                  'Review the recognized text before continuing. Changes to records require confirmation.',
             ),
           ] else ...[
             const SizedBox(height: AppSpacing.x4),
@@ -2377,23 +3108,40 @@ class _VoiceAssistantScreenState extends State<VoiceAssistantScreen> {
               child: Column(
                 crossAxisAlignment: CrossAxisAlignment.start,
                 children: [
-                  SectionHeader(title: 'Detected intent'),
-                  GlassChip(label: _text(_proposal!['intent'])),
-                  const SizedBox(height: AppSpacing.x2),
-                  Text(
-                    const JsonEncoder.withIndent(
-                      '  ',
-                    ).convert(_proposal!['proposed_action']),
+                  SectionHeader(
+                    title: reply.isEmpty
+                        ? 'Detected intent'
+                        : 'Assistant reply',
                   ),
-                  if (_proposal!['requires_confirmation'] == true) ...[
+                  if (reply.isNotEmpty) ...[
+                    Text(reply),
+                    const SizedBox(height: AppSpacing.x2),
+                    TextButton.icon(
+                      onPressed: () => _speakReply(reply),
+                      icon: Icon(AppIcons.voice),
+                      label: const Text('Speak reply'),
+                    ),
+                  ],
+                  if (reply.isEmpty) ...[
+                    GlassChip(label: _text(proposal['intent'])),
+                    const SizedBox(height: AppSpacing.x2),
+                    Text(
+                      const JsonEncoder.withIndent(
+                        '  ',
+                      ).convert(proposal['proposed_action']),
+                    ),
+                  ],
+                  if (proposal['requires_confirmation'] == true) ...[
                     const SizedBox(height: AppSpacing.x3),
                     GlassButton(
                       label: 'Review & confirm customer save',
                       icon: AppIcons.success,
-                      onPressed: _confirmCustomerDraft,
+                      onPressed: _processing ? null : _confirmCustomerDraft,
                     ),
                     TextButton(
-                      onPressed: () => setState(() => _proposal = null),
+                      onPressed: _processing
+                          ? null
+                          : () => setState(() => _proposal = null),
                       child: const Text('Cancel proposed action'),
                     ),
                   ],
@@ -2401,22 +3149,198 @@ class _VoiceAssistantScreenState extends State<VoiceAssistantScreen> {
               ),
             ),
           ],
-          if (_error != null) ...[
-            const SizedBox(height: AppSpacing.x3),
-            GlassListTile(
-              leading: AppIcons.warning,
-              title: _safeError(_error!),
-              trailing: IconButton(
-                tooltip: 'Retry',
-                onPressed: _propose,
-                icon: Icon(AppIcons.refresh),
-              ),
-            ),
-          ],
         ],
       ),
     );
   }
+
+  Widget _buildVoiceNavigationFeedback(VoiceNavigationMatch match) {
+    final intent = match.intent;
+    return GlassContainer(
+      blurSigma: AppBlur.subtle,
+      padding: const EdgeInsets.all(AppSpacing.x4),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          SectionHeader(
+            title: switch (match.status) {
+              VoiceNavigationStatus.matched => 'Command understood',
+              VoiceNavigationStatus.unclear => 'Choose a supported command',
+              VoiceNavigationStatus.denied => 'Navigation unavailable',
+              VoiceNavigationStatus.notNavigation => 'Voice navigation',
+            },
+          ),
+          if (intent != null) ...[
+            Text('Understood: ${intent.understoodCommand}'),
+            const SizedBox(height: AppSpacing.x1),
+            Text('Destination: ${intent.destination}'),
+            const SizedBox(height: AppSpacing.x3),
+            if (widget.onNavigate == null)
+              const Text('Open Voice Assistant from the dashboard to navigate.')
+            else
+              Text(
+                'Opening ${intent.destination}...',
+                textAlign: TextAlign.center,
+              ),
+          ] else if (match.status == VoiceNavigationStatus.unclear) ...[
+            const Text(
+              'I could not identify one destination. Try one of these:',
+            ),
+            const SizedBox(height: AppSpacing.x2),
+            Wrap(
+              spacing: AppSpacing.x2,
+              runSpacing: AppSpacing.x2,
+              children: [
+                for (final option in match.options)
+                  ActionChip(
+                    label: Text(option),
+                    onPressed: () {
+                      _transcript.text = option;
+                      _onTranscriptChanged(option);
+                      _routeRecognizedNavigation(option);
+                    },
+                  ),
+              ],
+            ),
+          ] else
+            const Text(
+              'Sign in with an authorized staff account to use voice navigation.',
+            ),
+        ],
+      ),
+    );
+  }
+}
+
+class VoiceNameMatchReview extends StatefulWidget {
+  final String transcript;
+  final List<Map<String, dynamic>> matches;
+  final ValueChanged<String> onResolved;
+
+  const VoiceNameMatchReview({
+    super.key,
+    required this.transcript,
+    required this.matches,
+    required this.onResolved,
+  });
+
+  @override
+  State<VoiceNameMatchReview> createState() => _VoiceNameMatchReviewState();
+}
+
+class _VoiceNameMatchReviewState extends State<VoiceNameMatchReview> {
+  final Map<int, String> _selections = {};
+
+  @override
+  void didUpdateWidget(covariant VoiceNameMatchReview oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.transcript != widget.transcript ||
+        !identical(oldWidget.matches, widget.matches)) {
+      _selections.clear();
+    }
+  }
+
+  String _optionKey(Map<String, dynamic> option) =>
+      '${_text(option['entity_type'])}:${_text(option['id'])}';
+
+  void _select(int index, String value) {
+    setState(() => _selections[index] = value);
+    if (_selections.length == widget.matches.length) {
+      final resolved = _resolvedTranscript();
+      if (resolved != null) widget.onResolved(resolved);
+    }
+  }
+
+  String? _resolvedTranscript() {
+    var transcript = widget.transcript;
+    final replacements = <({int start, int end, String name})>[];
+    for (var index = 0; index < widget.matches.length; index++) {
+      final selection = _selections[index];
+      if (selection == null || selection == 'none') continue;
+      final match = widget.matches[index];
+      final options = _list(match['options']).whereType<Map>().map(_map);
+      Map<String, dynamic>? chosen;
+      for (final option in options) {
+        if (_optionKey(option) == selection) {
+          chosen = option;
+          break;
+        }
+      }
+      if (chosen == null) return null;
+      final start = int.tryParse(_text(match['start']));
+      final end = int.tryParse(_text(match['end']));
+      if (start == null ||
+          end == null ||
+          start < 0 ||
+          end < start ||
+          end > transcript.length ||
+          transcript.substring(start, end) != _text(match['recognized_text'])) {
+        return null;
+      }
+      replacements.add((start: start, end: end, name: _text(chosen['name'])));
+    }
+    replacements.sort((left, right) => right.start.compareTo(left.start));
+    for (final replacement in replacements) {
+      transcript = transcript.replaceRange(
+        replacement.start,
+        replacement.end,
+        replacement.name,
+      );
+    }
+    return transcript;
+  }
+
+  @override
+  Widget build(BuildContext context) => GlassContainer(
+    blurSigma: AppBlur.subtle,
+    padding: const EdgeInsets.all(AppSpacing.x3),
+    child: Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        const SectionHeader(title: 'Confirm recognized names'),
+        const Text(
+          'Choose a matching record or keep the spoken text. Analysis stays '
+          'disabled until every name is resolved.',
+        ),
+        for (var index = 0; index < widget.matches.length; index++) ...[
+          const SizedBox(height: AppSpacing.x2),
+          Text(
+            'Possible ${_text(widget.matches[index]['entity_type'])} name: '
+            '“${_text(widget.matches[index]['recognized_text'])}”',
+          ),
+          DropdownButton<String>(
+            isExpanded: true,
+            value: _selections[index],
+            hint: const Text('Choose a record'),
+            items: [
+              for (final option in _list(
+                widget.matches[index]['options'],
+              ).whereType<Map>().map(_map))
+                DropdownMenuItem(
+                  value: _optionKey(option),
+                  child: Text(
+                    '${_text(option['name'])} — '
+                    '${_text(option['entity_type'])} #${_text(option['id'])}',
+                  ),
+                ),
+              const DropdownMenuItem(
+                value: 'none',
+                child: Text('None of these; keep the transcript'),
+              ),
+            ],
+            onChanged: (value) {
+              if (value != null) _select(index, value);
+            },
+          ),
+        ],
+        if (_selections.length == widget.matches.length &&
+            _resolvedTranscript() == null)
+          const Text(
+            'Could not apply a name choice safely. Edit the transcript to continue.',
+          ),
+      ],
+    ),
+  );
 }
 
 class AutomationHistoryScreen extends StatefulWidget {

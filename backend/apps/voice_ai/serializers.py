@@ -10,8 +10,8 @@ ALLOWED_EXTENSIONS = {'.wav', '.mp3', '.m4a', '.ogg'}
 class TranscribeInputSerializer(serializers.Serializer):
     file = serializers.FileField()
     language = serializers.ChoiceField(
-        choices=['en', 'ta', 'auto'],
-        default='auto',
+        choices=['en', 'ta'],
+        default='en',
     )
 
     def validate_file(self, upload):
@@ -33,8 +33,8 @@ class CommandInputSerializer(serializers.Serializer):
         trim_whitespace=True,
     )
     language = serializers.ChoiceField(
-        choices=['en', 'ta', 'auto'],
-        default='auto',
+        choices=['en', 'ta'],
+        default='en',
     )
 
 

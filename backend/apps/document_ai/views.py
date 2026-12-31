@@ -1,7 +1,13 @@
+import logging
+import logging
+import re
 import tempfile
+from datetime import date
 from pathlib import Path
 
 from django.conf import settings
+from django.core.exceptions import ValidationError as DjangoValidationError
+from django.core.validators import EmailValidator
 from django.db import transaction
 from django.shortcuts import get_object_or_404
 from django.utils import timezone
@@ -23,8 +29,14 @@ from api.serializers import CustomerSerializer, EmployeeSerializer, InternSerial
 from services.ai_provider import AIProviderUnavailable
 from services.paddleocr_service import OCRProcessingError, OCRUnavailable
 
+from .background import enqueue_local_scan
 from .models import DocumentScan
-from .processing import PermanentDocumentError, process_scan_record
+from .processing import (
+    PermanentDocumentError,
+    _field_confidences,
+    _field_warnings,
+    process_scan_record,
+)
 from .serializers import ConfirmInputSerializer, ScanInputSerializer
 from .permissions import IsDocumentAIStaffMember
 from .throttles import DocumentAIUserThrottle
@@ -32,6 +44,9 @@ from .throttles import DocumentAIUserThrottle
 
 class UnsupportedDocumentFile(ValueError):
     pass
+
+
+logger = logging.getLogger(__name__)
 
 
 CUSTOMER_MAPS = {
@@ -154,16 +169,21 @@ def scan(request):
             try:
                 process_document_scan.delay(scan_record.pk)
             except OperationalError:
-                _mark_failed(scan_record, 'The background queue is unavailable.')
-                scan_record.source_file = ''
-                scan_record.save(update_fields=['source_file', 'updated_at'])
-                return Response(
-                    {
-                        'detail': 'The background queue is unavailable. Retry or request a synchronous scan.',
-                        'code': 'task_queue_unavailable',
-                    },
-                    status=status.HTTP_503_SERVICE_UNAVAILABLE,
+                logger.warning(
+                    'Background queue unavailable; using local scan worker for scan %s.',
+                    scan_record.pk,
                 )
+                try:
+                    enqueue_local_scan(scan_record.pk, temporary_path)
+                except RuntimeError:
+                    _mark_failed(scan_record, 'The local document worker is unavailable.')
+                    return Response(
+                        {
+                            'detail': 'The document worker is unavailable. Retry the scan.',
+                            'code': 'document_worker_unavailable',
+                        },
+                        status=status.HTTP_503_SERVICE_UNAVAILABLE,
+                    )
             queued = True
             return Response({
                 'scan_id': scan_record.pk,
@@ -246,6 +266,10 @@ def scan_status(request, scan_id):
             for line in scan_record.ocr_lines
             if isinstance(line, dict)
         ]
+        field_confidence, low_confidence_fields = _field_confidences(
+            safe_extracted,
+            scan_record.ocr_lines,
+        )
         response.update({
             'data': safe_extracted,
             'ocr': {
@@ -253,6 +277,9 @@ def scan_status(request, scan_id):
                 'lines': safe_lines,
                 'average_confidence': scan_record.average_confidence,
             },
+            'field_confidence': field_confidence,
+            'low_confidence_fields': low_confidence_fields,
+            'field_warnings': _field_warnings(safe_extracted),
             'warnings': scan_record.warnings,
         })
     if scan_record.error_message:
@@ -326,6 +353,47 @@ def _resume_data(document_type, target, reviewed_data):
     return {key: value for key, value in result.items() if value is not None}
 
 
+def _reviewed_field_errors(value):
+    errors = {}
+    phone_keys = {
+        'phone', 'whatsapp', 'alternate_phone', 'emergency_contact_phone',
+    }
+
+    def visit(node, path=''):
+        if isinstance(node, dict):
+            for key, child in node.items():
+                visit(child, f'{path}.{key}' if path else key)
+            return
+        if isinstance(node, list):
+            for index, child in enumerate(node):
+                visit(child, f'{path}.{index}' if path else str(index))
+            return
+        if not isinstance(node, str) or not node.strip():
+            return
+
+        key = path.rsplit('.', 1)[-1].casefold()
+        if key == 'email':
+            try:
+                EmailValidator()(node)
+            except DjangoValidationError:
+                errors[path] = 'Enter a valid email address.'
+        elif key in phone_keys:
+            digits = re.sub(r'\D', '', node)
+            if not re.fullmatch(r'[+0-9().\-\s]+', node) or not 7 <= len(digits) <= 15:
+                errors[path] = 'Enter a phone number containing 7 to 15 digits.'
+        elif key.endswith('_date') or key == 'date_of_birth':
+            try:
+                parsed = date.fromisoformat(node)
+            except ValueError:
+                errors[path] = 'Enter a valid date in YYYY-MM-DD format; dates are not auto-corrected.'
+            else:
+                if parsed.isoformat() != node:
+                    errors[path] = 'Enter a valid date in YYYY-MM-DD format; dates are not auto-corrected.'
+
+    visit(value)
+    return errors
+
+
 @api_view(['POST'])
 @permission_classes([IsAuthenticated, IsDocumentAIStaffMember])
 @throttle_classes([DocumentAIUserThrottle])
@@ -334,6 +402,15 @@ def confirm(request):
     if not serializer.is_valid():
         return Response(serializer.errors, status=status.HTTP_400_BAD_REQUEST)
     data = serializer.validated_data
+    field_errors = _reviewed_field_errors(data['reviewed_data'])
+    if field_errors:
+        return Response(
+            {
+                'detail': 'Correct the highlighted fields before saving.',
+                'field_errors': field_errors,
+            },
+            status=status.HTTP_400_BAD_REQUEST,
+        )
 
     with transaction.atomic():
         scan_record = get_object_or_404(

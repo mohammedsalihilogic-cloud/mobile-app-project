@@ -29,11 +29,17 @@ In another PowerShell window:
     Set-Location -LiteralPath 'E:\ilogic mobile app merged\ilogic_mobile_app_full_fixed (2)\ilogic_mobile_app_full_fixed\ilogic_mobile_app'
     flutter run --dart-define=API_BASE_URL=http://10.0.2.2:8000/api
 
+For Chrome on this same PC, run:
+
+    flutter run -d chrome --web-port 8080 --dart-define=API_BASE_URL=http://127.0.0.1:8000/api
+
+Port 8080 serves the Flutter web UI; Django's API remains on port 8000. This local Django + Ollama setup does not require an external AI API key in Flutter. Keep any backend credentials in `backend/.env`.
+
 For a physical phone on the same Wi-Fi, set API_BASE_URL to http://<PC-LAN-IPv4>:8000/api and add that IP to DJANGO_ALLOWED_HOSTS in backend/.env. No current phone or AVD is available, so these journeys remain unverified. Existing Android licenses still need acceptance before standard Android SDK use.
 
 ## AI services
 
-Ollama should remain on the PC at localhost:11434. The phone should call Django only. The configured model qwen3:0.6b is present. PaddleOCR and its cached English models are installed and locally verified as described below. Whisper and Redis server are not detected. n8n files exist but Docker is not detected; keep n8n internal unless its licence and use are reviewed.
+Ollama should remain on the PC at localhost:11434. The phone should call Django only. The configured model qwen3:0.6b is present. PaddleOCR and its cached English models are installed and locally verified as described below. faster-whisper 1.2.1 and av 18.1.1 are installed; the model cache path is `E:\whisper-models`. Redis server is not detected. n8n files exist but Docker is not detected; keep n8n internal unless its licence and use are reviewed.
 
 PaddleOCR 3.8.0 and PaddlePaddle 3.2.0 are installed in `backend\.venv-ai-phase1`; the PP-OCRv4 English models are cached in `backend\.paddlex` (12.78 MB). Real OCR inference through the Django service passed on 2026-12-30. Start Django with `backend\start_server.bat`; it verifies that the correct environment and PaddleOCR import are available before serving. If the mobile app still reports that PaddleOCR is missing, stop any older Django process and restart it with this script.
 
@@ -49,7 +55,7 @@ The latest debug APK build produced `build/app/outputs/flutter-apk/app-debug.apk
 - Ollama and Django local AI inference passed (5.49 seconds via CLI; 2.15 seconds through the Django AI client). The client verification disabled usage-record persistence.
 - Local PaddleOCR inference passed in 49.32 seconds, recognizing ephemeral test text with 0.986 average confidence. Cached PP-OCRv4 models total 12,783,196 bytes; no model download was required.
 - No AVD or Android device was listed by `emulator -list-avds` / `adb devices -l`. Android SDK licenses are still pending. The Android 37.0 Google APIs x86_64 image is 2,143,899,425 bytes; destination would be `E:\ilogic-android-sdk\system-images\android-37.0\google_apis\x86_64`. Await user approval before downloading. AVD data can be stored at `E:\ilogic-avd`.
-- Docker, a native Redis server, n8n and Whisper CLI were not detected. WSL is not installed. Do not treat these optional runtimes as available.
+- Docker, a native Redis server and n8n were not detected. WSL is not installed. Do not treat these optional runtimes as available.
 - The E: Gradle cache `E:\ilogic-gradle-home` previously enabled the successful debug build. Another existing cache, `E:\ilogic-gradle-home-migrated`, had inaccessible Gradle launcher JARs; set `GRADLE_USER_HOME` to the verified cache in the build shell and recheck before use.
 - Mobile default API base is `http://10.0.2.2:8000/api` for the Android emulator. For a physical phone, pass `--dart-define=API_BASE_URL=http://<PC-LAN-IP>:8000/api`; the current private Wi-Fi host was added to ignored `backend/.env`, but no private-only firewall rule has been opened and no phone is connected.
 - Release API traffic must use HTTPS. The produced release APK currently defaults to the emulator address and is not configured for phone/backend reachability. Build a phone release only after the backend has a reachable HTTPS URL: `flutter build apk --release --dart-define="API_BASE_URL=https://your-backend.example/api"`.

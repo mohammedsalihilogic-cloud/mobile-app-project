@@ -10,8 +10,57 @@ from api.secure_fields import redact_sensitive_text
 from .schemas import DOCUMENT_SCHEMAS
 
 
+_LABELED_PHONE = re.compile(
+    r'^\s*(?:phone|mobile|telephone|tel\.?|cell(?:ular)?)'
+    r'\s*(?:[:#=-]\s*|\s+)'
+    r'([+0-9][+0-9().\-\s]*)\s*$',
+    re.IGNORECASE,
+)
+_SUSPICIOUS_EMAIL_TLDS = frozenset({'con', 'c0m', 'comm', 'cpm'})
+
+
 class PermanentDocumentError(ValueError):
     pass
+
+
+def _recover_missing_labeled_phone(data, lines):
+    if data.get('phone') not in (None, ''):
+        return
+
+    candidates = {}
+    for line in lines:
+        match = _LABELED_PHONE.fullmatch(str(line.get('text', '')))
+        if not match:
+            continue
+        value = match.group(1).strip()
+        digits = re.sub(r'\D', '', value)
+        if 7 <= len(digits) <= 15:
+            candidates.setdefault(digits, value)
+    if len(candidates) == 1:
+        data['phone'] = next(iter(candidates.values()))
+
+
+def _field_warnings(data):
+    warnings = {}
+
+    def visit(value, path=''):
+        if isinstance(value, dict):
+            for key, child in value.items():
+                visit(child, f'{path}.{key}' if path else key)
+        elif isinstance(value, list):
+            for index, child in enumerate(value):
+                visit(child, f'{path}.{index}' if path else str(index))
+        elif path.rsplit('.', 1)[-1].casefold() == 'email' and isinstance(value, str):
+            domain = value.rpartition('@')[2]
+            suffix = domain.rpartition('.')[2].casefold()
+            if suffix in _SUSPICIOUS_EMAIL_TLDS:
+                warnings[path] = (
+                    f"Email suffix '.{suffix}' may be an OCR misread; "
+                    'verify it against the document. No correction was applied.'
+                )
+
+    visit(data)
+    return warnings
 
 
 def _normalise(value):
@@ -92,14 +141,19 @@ def process_scan_record(scan_record):
         raise PermanentDocumentError(
             'No readable text was found. Try a sharper, well-lit image.'
         )
-    scan_record.raw_text = raw_text
-    scan_record.ocr_lines = [
-        {
+    threshold = settings.AI_DOCUMENT_LOW_CONFIDENCE_THRESHOLD
+    ocr_lines = []
+    for line in ocr_result['lines']:
+        safe_line = {
             **line,
             'text': redact_sensitive_text(str(line.get('text', ''))),
         }
-        for line in ocr_result['lines']
-    ]
+        safe_line['low_confidence'] = (
+            float(line.get('confidence', 0.0)) < threshold
+        )
+        ocr_lines.append(safe_line)
+    scan_record.raw_text = raw_text
+    scan_record.ocr_lines = ocr_lines
     scan_record.average_confidence = ocr_result['average_confidence']
     scan_record.save(update_fields=[
         'raw_text',
@@ -116,11 +170,13 @@ def process_scan_record(scan_record):
         )
 
     sanitized_extracted = _sanitize_extracted_data(extracted['data'])
+    _recover_missing_labeled_phone(sanitized_extracted, ocr_result['lines'])
     field_confidence, low_confidence_fields = _field_confidences(
         sanitized_extracted,
         ocr_result['lines'],
     )
-    warnings = []
+    field_warnings = _field_warnings(sanitized_extracted)
+    warnings = list(ocr_result.get('quality_warnings') or [])
     if ocr_result['average_confidence'] < settings.AI_DOCUMENT_LOW_CONFIDENCE_THRESHOLD:
         warnings.append('blurry_or_low_quality_image')
     if low_confidence_fields:
@@ -129,13 +185,7 @@ def process_scan_record(scan_record):
     scan_record.status = 'draft'
     scan_record.raw_text = raw_text
     scan_record.extracted_json = sanitized_extracted
-    scan_record.ocr_lines = [
-        {
-            **line,
-            'text': redact_sensitive_text(str(line.get('text', ''))),
-        }
-        for line in ocr_result['lines']
-    ]
+    scan_record.ocr_lines = ocr_lines
     scan_record.average_confidence = ocr_result['average_confidence']
     scan_record.warnings = warnings
     scan_record.error_message = ''
@@ -160,5 +210,6 @@ def process_scan_record(scan_record):
         },
         'field_confidence': field_confidence,
         'low_confidence_fields': low_confidence_fields,
+        'field_warnings': field_warnings,
         'warnings': warnings,
     }

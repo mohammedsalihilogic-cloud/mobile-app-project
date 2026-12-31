@@ -185,12 +185,7 @@ AI_DOCUMENT_STORAGE_ROOT = env(
     'AI_DOCUMENT_STORAGE_ROOT',
     str(BASE_DIR / 'private_document_uploads'),
 )
-WHISPER_CPP_EXECUTABLE = env('WHISPER_CPP_EXECUTABLE', '').strip()
-WHISPER_CPP_MODEL = env('WHISPER_CPP_MODEL', '').strip()
-WHISPER_CPP_TIMEOUT_SECONDS = int(env('WHISPER_CPP_TIMEOUT_SECONDS', '120'))
-WHISPER_CPP_THREADS = int(env('WHISPER_CPP_THREADS', '2'))
-if WHISPER_CPP_TIMEOUT_SECONDS <= 0 or not 1 <= WHISPER_CPP_THREADS <= 16:
-    raise ValueError('Whisper timeout and thread count are out of range.')
+WHISPER_MODEL_DIR = env('WHISPER_MODEL_DIR', r'E:\whisper-models').strip()
 ML_MIN_TRAINING_ROWS = int(env('ML_MIN_TRAINING_ROWS', '30'))
 ML_LEAD_POSITIVE_STATUSES = tuple(
     value.strip().casefold()
@@ -209,8 +204,13 @@ AI_MODEL_STORAGE_ROOT = env(
 PADDLE_OCR_LANG = env('PADDLE_OCR_LANG', 'en')
 PADDLE_OCR_VERSION = env('PADDLE_OCR_VERSION', 'PP-OCRv4')
 PADDLE_OCR_CPU_THREADS = int(env('PADDLE_OCR_CPU_THREADS', '2'))
+_default_paddle_cache = (
+    Path(r'E:\paddlex-cache')
+    if os.name == 'nt' and Path(r'E:\paddlex-cache').is_dir()
+    else BASE_DIR / '.paddlex'
+)
 PADDLE_OCR_MODEL_CACHE = Path(
-    env('PADDLE_OCR_MODEL_CACHE', str(BASE_DIR / '.paddlex'))
+    env('PADDLE_OCR_MODEL_CACHE', str(_default_paddle_cache))
 ).expanduser()
 if not PADDLE_OCR_MODEL_CACHE.is_absolute():
     PADDLE_OCR_MODEL_CACHE = BASE_DIR / PADDLE_OCR_MODEL_CACHE

@@ -5,6 +5,8 @@ import 'dart:convert';
 import 'package:animations/animations.dart';
 import 'package:flutter/services.dart';
 import 'features/ai_phase7_page.dart';
+import 'features/ai_workspace/voice_navigation.dart';
+import 'features/ai_workspace/voice_confirmation.dart';
 import 'services/api_service.dart';
 import 'services/ai_service.dart';
 import 'widgets/glass_ui.dart';

@@ -31,7 +31,7 @@ Text generation uses only the local Ollama service (`AI_PROVIDER=ollama`) and th
 configured local Qwen3 model. Django rejects non-loopback Ollama URLs. No xAI/Grok
 provider is active in the application code; legacy external-provider settings are
 not needed. Audio transcription is separate and requires a locally installed
-whisper.cpp executable and model. The phone communicates with Django, not Ollama.
+faster-whisper small model cache. The phone communicates with Django, not Ollama.
 
 For emulator and physical-device API URLs, see `SETUP_GUIDE.md`. Chat history is
 private to the authenticated user. AI-generated actions remain proposals until a

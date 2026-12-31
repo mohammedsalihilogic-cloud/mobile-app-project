@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:convert';
 import 'dart:typed_data';
 import 'package:flutter/foundation.dart' show kIsWeb;
@@ -39,6 +40,9 @@ class ApiService {
   static bool get isLoggedIn => _token != null;
 
   static const _timeout = Duration(seconds: 20);
+  static const aiAnalysisTimeout = Duration(minutes: 4);
+  static const documentProcessingTimeout = Duration(minutes: 5);
+  static const voiceTranscriptionTimeout = Duration(minutes: 3);
 
   static Map<String, String> get _headers => {
     'Content-Type': 'application/json',
@@ -90,20 +94,30 @@ class ApiService {
     }
   }
 
-  static Future<http.Response> _send(
-    Future<http.Response> Function() call,
-  ) async {
-    try {
-      return await call().timeout(_timeout);
-    } on Exception catch (e) {
-      throw ApiException(
-        'Cannot reach server at $baseUrl.\n'
-        'Start Django with: python manage.py runserver 0.0.0.0:8000\n'
-        'Android emulator API URL: http://10.0.2.2:8000/api\n'
-        'For a phone, use --dart-define=API_BASE_URL=http://<PC-LAN-IP>:8000/api, '
-        'connect both devices to the same Wi-Fi, and allow TCP 8000 on the '
-        'Private network.\n($e)',
+  static ApiException _timeoutError(Duration timeout, Object error) =>
+      ApiException(
+        'API request to $baseUrl timed out after ${timeout.inSeconds} seconds. '
+        'The server may still be processing; verify Django and Ollama are '
+        'running before retrying. ($error)',
       );
+
+  static ApiException _connectionError(Object error) => ApiException(
+    'Cannot connect to API at $baseUrl. Ensure Django is running on port 8000. '
+    '($error)',
+  );
+
+  static Future<http.Response> _send(
+    Future<http.Response> Function() call, {
+    Duration timeout = _timeout,
+  }) async {
+    try {
+      return await call().timeout(timeout);
+    } on TimeoutException catch (e) {
+      throw _timeoutError(timeout, e);
+    } on http.ClientException catch (e) {
+      throw _connectionError(e);
+    } on Exception catch (e) {
+      throw ApiException('API request failed: $e');
     }
   }
 
@@ -168,11 +182,13 @@ class ApiService {
 
   static Future<Map<String, dynamic>> addData(
     String endpoint,
-    Map<String, dynamic> data,
-  ) async {
+    Map<String, dynamic> data, {
+    Duration timeout = _timeout,
+  }) async {
     final r = await _send(
       () =>
           http.post(_uri(endpoint), headers: _headers, body: jsonEncode(data)),
+      timeout: timeout,
     );
     return _decode(r, [200, 201]) as Map<String, dynamic>;
   }
@@ -224,6 +240,7 @@ class ApiService {
     required Uint8List bytes,
     required String fileField,
     required String fileName,
+    Duration timeout = const Duration(seconds: 120),
   }) async {
     final req = http.MultipartRequest('POST', _uri(endpoint))
       ..fields.addAll(fields);
@@ -237,14 +254,18 @@ class ApiService {
       ),
     );
     try {
-      final streamed = await req.send().timeout(const Duration(seconds: 120));
+      final streamed = await req.send().timeout(timeout);
       final r = await http.Response.fromStream(streamed);
-      final okCodes = endpoint == 'document-ai/scan' ? [200, 201] : [200];
+      final okCodes = endpoint == 'document-ai/scan' ? [200, 201, 202] : [200];
       return _decode(r, okCodes) as Map<String, dynamic>;
     } on ApiException {
       rethrow;
+    } on TimeoutException catch (e) {
+      throw _timeoutError(timeout, e);
+    } on http.ClientException catch (e) {
+      throw _connectionError(e);
     } on Exception catch (e) {
-      throw ApiException('Cannot reach server at $baseUrl.\n($e)');
+      throw ApiException('Multipart API request failed: $e');
     }
   }
 

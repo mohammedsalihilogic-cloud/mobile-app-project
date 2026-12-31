@@ -11,7 +11,9 @@ class AiService {
   });
 
   static Future<Map<String, dynamic>> resumeAnalyze(String text) =>
-      ApiService.addData('ai/resume-analyze', {'text': text});
+      ApiService.addData('ai/resume-analyze', {
+        'text': text,
+      }, timeout: ApiService.aiAnalysisTimeout);
 
   static Future<Map<String, dynamic>> summarize({
     required String text,
@@ -24,11 +26,15 @@ class AiService {
     required String documentType,
   }) => ApiService.multipartData(
     'document-ai/scan',
-    fields: {'document_type': documentType, 'process_async': 'false'},
+    fields: {'document_type': documentType, 'process_async': 'true'},
     bytes: bytes,
     fileField: 'file',
     fileName: fileName,
+    timeout: ApiService.documentProcessingTimeout,
   );
+
+  static Future<Map<String, dynamic>> documentScanStatus(int scanId) =>
+      ApiService.getObjectData('document-ai/scan/$scanId');
 
   static Future<Map<String, dynamic>> confirmDocument({
     required int scanId,
@@ -50,6 +56,7 @@ class AiService {
     bytes: bytes,
     fileField: 'file',
     fileName: fileName,
+    timeout: ApiService.voiceTranscriptionTimeout,
   );
 
   static Future<Map<String, dynamic>> voiceCommand({

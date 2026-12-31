@@ -14,6 +14,9 @@ class DashboardPage extends StatefulWidget {
 
 class _DashboardPageState extends State<DashboardPage> {
   int selectedIndex = 0;
+  final _employeePageKey = GlobalKey<_EmployeePageState>();
+  final _customerPageKey = GlobalKey<_CustomerPageState>();
+  String _alertsInitialType = 'All';
 
   final employees = <Employee>[];
   final customers = <Customer>[];
@@ -194,8 +197,13 @@ class _DashboardPageState extends State<DashboardPage> {
           labelType: NavigationRailLabelType.all,
           minWidth: 76,
           groupAlignment: -1,
-          onDestinationSelected: (index) =>
-              setState(() => selectedIndex = index),
+          onDestinationSelected: (index) {
+            if (index == 4) {
+              _selectTab(index);
+            } else {
+              setState(() => selectedIndex = index);
+            }
+          },
           destinations: [
             railDestination('Home', Icons.dashboard_outlined, Icons.dashboard),
             railDestination('Employees', Icons.people_outline, Icons.people),
@@ -219,11 +227,24 @@ class _DashboardPageState extends State<DashboardPage> {
     final palette = context.appPalette;
     final pages = [
       dashboardContent(),
-      EmployeePage(employees: employees, onChanged: refresh),
-      CustomerPage(customers: customers, onChanged: refresh),
+      EmployeePage(
+        key: _employeePageKey,
+        employees: employees,
+        onChanged: refresh,
+      ),
+      CustomerPage(
+        key: _customerPageKey,
+        customers: customers,
+        onChanged: refresh,
+      ),
       InternPage(interns: interns, onChanged: refresh),
-      AlertsPage(alerts: alerts, customers: customers, onRefresh: loadAll),
-      const AiPhase7Hub(),
+      AlertsPage(
+        alerts: alerts,
+        customers: customers,
+        onRefresh: loadAll,
+        initialType: _alertsInitialType,
+      ),
+      AiPhase7Hub(onNavigate: _handleVoiceNavigation),
     ];
 
     return Scaffold(
@@ -283,7 +304,7 @@ class _DashboardPageState extends State<DashboardPage> {
                             label: 'Alerts',
                             badgeCount: alerts.length,
                             selected: selectedIndex == 4,
-                            onTap: () => setState(() => selectedIndex = 4),
+                            onTap: () => _selectTab(4),
                           ),
                         ),
                         Expanded(
@@ -304,6 +325,131 @@ class _DashboardPageState extends State<DashboardPage> {
   }
 
   void refresh() => setState(() {});
+
+  void _selectTab(int index, {String alertType = 'All'}) {
+    setState(() {
+      selectedIndex = index;
+      _alertsInitialType = alertType;
+    });
+  }
+
+  void _handleVoiceNavigation(VoiceNavigationIntent intent) {
+    voiceNavigationDebugLog(
+      'dashboard handler received action=${intent.action.name}',
+    );
+    final isStaff = ApiService.isStaff;
+    final isAdmin = ApiService.isAdmin;
+    final allowed = VoiceNavigationMatcher.isAllowed(
+      isStaff: isStaff,
+      isAdmin: isAdmin,
+    );
+    voiceNavigationDebugLog(
+      'dashboard permission recheck staff=$isStaff, admin=$isAdmin, allowed=$allowed',
+    );
+    if (!allowed) {
+      showMsg(context, 'Voice navigation is not available for this account.');
+      return;
+    }
+
+    showMsg(context, 'Voice command understood: ${intent.understoodCommand}');
+    switch (intent.action) {
+      case VoiceNavigationAction.openEmployees:
+        voiceNavigationDebugLog('dashboard switching to Employees tab');
+        _selectTab(1);
+        voiceNavigationDebugLog(
+          'dashboard destination selected; selectedIndex=$selectedIndex',
+        );
+        return;
+      case VoiceNavigationAction.searchEmployees:
+        voiceNavigationDebugLog('dashboard switching to employee search');
+        _selectTab(1);
+        WidgetsBinding.instance.addPostFrameCallback((_) {
+          if (!mounted) return;
+          final page = _employeePageKey.currentState;
+          if (page == null) {
+            voiceNavigationDebugLog('employee search page state unavailable');
+            showMsg(context, 'The employee search could not be opened.');
+            return;
+          }
+          page.setSearchQuery(intent.searchQuery!);
+        });
+        return;
+      case VoiceNavigationAction.addEmployee:
+        voiceNavigationDebugLog('dashboard switching to Employee form');
+        _selectTab(1);
+        WidgetsBinding.instance.addPostFrameCallback((_) {
+          if (!mounted) return;
+          final page = _employeePageKey.currentState;
+          if (page == null) {
+            voiceNavigationDebugLog('employee form page state unavailable');
+            showMsg(context, 'The employee form could not be opened.');
+            return;
+          }
+          voiceNavigationDebugLog('employee page mounted; opening voice form');
+          unawaited(
+            page.openVoiceForm(
+              voiceFields: {
+                'Employee Name': ?intent.formFields['name'],
+                'Phone Number': ?intent.formFields['phone'],
+              },
+              voiceLanguage: intent.language,
+            ),
+          );
+        });
+        return;
+      case VoiceNavigationAction.openCustomers:
+        voiceNavigationDebugLog('dashboard switching to Customers tab');
+        _selectTab(2);
+        voiceNavigationDebugLog(
+          'dashboard destination selected; selectedIndex=$selectedIndex',
+        );
+        return;
+      case VoiceNavigationAction.searchCustomers:
+        voiceNavigationDebugLog('dashboard switching to customer search');
+        _selectTab(2);
+        WidgetsBinding.instance.addPostFrameCallback((_) {
+          if (!mounted) return;
+          final page = _customerPageKey.currentState;
+          if (page == null) {
+            voiceNavigationDebugLog('customer search page state unavailable');
+            showMsg(context, 'The customer search could not be opened.');
+            return;
+          }
+          page.setSearchQuery(intent.searchQuery!);
+        });
+        return;
+      case VoiceNavigationAction.addCustomer:
+        voiceNavigationDebugLog('dashboard switching to Customer form');
+        _selectTab(2);
+        WidgetsBinding.instance.addPostFrameCallback((_) {
+          if (!mounted) return;
+          final page = _customerPageKey.currentState;
+          if (page == null) {
+            voiceNavigationDebugLog('customer form page state unavailable');
+            showMsg(context, 'The customer form could not be opened.');
+            return;
+          }
+          voiceNavigationDebugLog('customer page mounted; opening voice form');
+          unawaited(
+            page.openVoiceForm(
+              voiceFields: {
+                'Company / Client Name': ?intent.formFields['name'],
+                'Phone Number': ?intent.formFields['phone'],
+              },
+              voiceLanguage: intent.language,
+            ),
+          );
+        });
+        return;
+      case VoiceNavigationAction.openAmc:
+        voiceNavigationDebugLog('dashboard switching to AMC alerts');
+        _selectTab(4, alertType: 'AMC');
+        voiceNavigationDebugLog(
+          'dashboard destination selected; selectedIndex=$selectedIndex',
+        );
+        return;
+    }
+  }
 
   Future<void> _openGlobalSearch(BuildContext context) async {
     final controller = TextEditingController();
@@ -731,7 +877,7 @@ class _DashboardPageState extends State<DashboardPage> {
                       color: AppColors.orange,
                       onTap: () {
                         Navigator.of(sheetContext).pop();
-                        setState(() => selectedIndex = 4);
+                        _selectTab(4);
                       },
                     ),
                     if (ApiService.isAdmin)
@@ -839,8 +985,7 @@ class _DashboardPageState extends State<DashboardPage> {
                               size: controlSize,
                               tooltip: 'Alerts',
                               icon: Icons.notifications_none_rounded,
-                              onPressed: () =>
-                                  setState(() => selectedIndex = 4),
+                              onPressed: () => _selectTab(4),
                             ),
                             SizedBox(width: gap),
                             PopupMenuButton<_HomeMenuAction>(
@@ -961,7 +1106,7 @@ class _DashboardPageState extends State<DashboardPage> {
                     expiredCount: expiredAlerts,
                     soonCount: soonAlerts,
                     pendingCount: dueCustomers,
-                    onTap: () => setState(() => selectedIndex = 4),
+                    onTap: () => _selectTab(4),
                   ),
                   const SizedBox(height: 10),
                   _TodayListCard(

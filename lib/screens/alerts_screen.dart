@@ -165,12 +165,14 @@ class AlertsPage extends StatefulWidget {
   final List<Map<String, dynamic>> alerts;
   final List<Customer> customers;
   final Future<void> Function() onRefresh;
+  final String initialType;
 
   const AlertsPage({
     super.key,
     required this.alerts,
     required this.customers,
     required this.onRefresh,
+    this.initialType = 'All',
   });
 
   @override
@@ -179,8 +181,14 @@ class AlertsPage extends StatefulWidget {
 
 class _AlertsPageState extends State<AlertsPage> {
   String _urgency = 'All';
-  String _type = 'All';
+  late String _type;
   final Set<int> _pendingDeleteIds = {};
+
+  @override
+  void initState() {
+    super.initState();
+    _type = widget.initialType;
+  }
 
   Future<void> _deleteCustomer(Customer customer) async {
     final id = customer.dbId;

@@ -30,10 +30,44 @@ class _EmployeePageState extends State<EmployeePage> {
     super.dispose();
   }
 
-  Future<void> openForm([Employee? old]) async {
+  void setSearchQuery(String query) {
+    setState(() {
+      _query = query;
+      _searchController.value = TextEditingValue(
+        text: query,
+        selection: TextSelection.collapsed(offset: query.length),
+      );
+    });
+  }
+
+  Future<void> openForm([Employee? old]) => _openForm(old);
+
+  Future<void> openVoiceForm({
+    Map<String, String> voiceFields = const {},
+    String voiceLanguage = 'en',
+  }) => _openForm(
+    null,
+    voiceFields: voiceFields,
+    voiceInitiated: true,
+    voiceLanguage: voiceLanguage,
+  );
+
+  Future<void> _openForm(
+    Employee? old, {
+    Map<String, String> voiceFields = const {},
+    bool voiceInitiated = false,
+    String voiceLanguage = 'en',
+  }) async {
     final result = await Navigator.push<Employee>(
       context,
-      sharedAxisRoute(EmployeeFormPage(employee: old)),
+      sharedAxisRoute(
+        EmployeeFormPage(
+          employee: old,
+          initialValues: voiceFields,
+          voiceInitiated: voiceInitiated,
+          voiceLanguage: voiceLanguage,
+        ),
+      ),
     );
 
     if (!mounted || result == null) return;
@@ -601,7 +635,17 @@ class EmployeeDetailsPage extends StatelessWidget {
 
 class EmployeeFormPage extends StatefulWidget {
   final Employee? employee;
-  const EmployeeFormPage({super.key, this.employee});
+  final Map<String, String> initialValues;
+  final bool voiceInitiated;
+  final String voiceLanguage;
+
+  const EmployeeFormPage({
+    super.key,
+    this.employee,
+    this.initialValues = const {},
+    this.voiceInitiated = false,
+    this.voiceLanguage = 'en',
+  });
 
   @override
   State<EmployeeFormPage> createState() => _EmployeeFormPageState();
@@ -662,6 +706,7 @@ class _EmployeeFormPageState extends State<EmployeeFormPage>
   final skillLevels = <String>[];
   Uint8List? photo;
   bool saving = false;
+  bool _voiceSummarySpeaking = false;
   bool _dirty = false;
   bool _reviewing = false;
   int _currentStep = 0;
@@ -701,7 +746,9 @@ class _EmployeeFormPageState extends State<EmployeeFormPage>
     }
 
     final e = widget.employee;
-    if (e == null) restoreSessionDraft('employee', fields);
+    if (e == null && !widget.voiceInitiated) {
+      restoreSessionDraft('employee', fields);
+    }
     if (e != null) {
       final values = <String, String>{
         'Employee Name': e.name,
@@ -795,7 +842,59 @@ class _EmployeeFormPageState extends State<EmployeeFormPage>
       markAuto(['Joining Date']);
       fillNextCode('employee', 'Employee ID');
     }
+    for (final entry in widget.initialValues.entries) {
+      if (fields.containsKey(entry.key)) fields[entry.key]!.text = entry.value;
+    }
+    _dirty = widget.voiceInitiated && widget.initialValues.isNotEmpty;
     watchFields({});
+  }
+
+  Future<void> _confirmVoiceSave() async {
+    final confirmed = await showVoiceSaveConfirmation(
+      context,
+      summary: _voiceSaveSummary(),
+      language: widget.voiceLanguage,
+    );
+    if (!mounted) return;
+    if (confirmed != true) {
+      if (confirmed == false) {
+        showMsg(context, 'Save cancelled. No employee was saved.');
+      }
+      return;
+    }
+    await save();
+  }
+
+  Future<void> _handleSavePress() async {
+    if (_voiceSummarySpeaking) return;
+    if (_reviewing && widget.voiceInitiated) {
+      setState(() => _voiceSummarySpeaking = true);
+      try {
+        await speakVoiceSaveSummary(
+          summary: _voiceSaveSummary(),
+          language: widget.voiceLanguage,
+        );
+      } catch (error) {
+        if (mounted) {
+          showMsg(context, 'Could not read the details aloud: $error');
+        }
+      } finally {
+        if (mounted) setState(() => _voiceSummarySpeaking = false);
+      }
+    }
+    await save();
+  }
+
+  String _voiceSaveSummary() {
+    final details = [
+      if (fields['Employee Name']!.text.trim().isNotEmpty)
+        'Name ${fields['Employee Name']!.text.trim()}',
+      if (fields['Phone Number']!.text.trim().isNotEmpty)
+        'phone ${fields['Phone Number']!.text.trim()}',
+    ];
+    return details.isEmpty
+        ? 'Review employee details before saving'
+        : 'Save employee. ${details.join(', ')}';
   }
 
   void addSkill() {
@@ -1261,6 +1360,23 @@ class _EmployeeFormPageState extends State<EmployeeFormPage>
   Widget _reviewContent() => ListView(
     padding: const EdgeInsets.all(18),
     children: [
+      if (widget.voiceInitiated)
+        Card(
+          child: ListTile(
+            leading: const Icon(Icons.mic_none),
+            title: const Text('Save by voice'),
+            subtitle: const Text(
+              'Hear the entered details, then say yes or no.',
+            ),
+            trailing: IconButton(
+              tooltip: 'Confirm save by voice',
+              onPressed: saving || _voiceSummarySpeaking
+                  ? null
+                  : _confirmVoiceSave,
+              icon: const Icon(Icons.record_voice_over),
+            ),
+          ),
+        ),
       Card(
         child: ListTile(
           leading: Icon(
@@ -1713,13 +1829,13 @@ class _EmployeeFormPageState extends State<EmployeeFormPage>
         ),
         bottomNavigationBar: stickySaveBar(
           context,
-          saving: saving,
+          saving: saving || _voiceSummarySpeaking,
           label: _reviewing
               ? (widget.employee == null ? 'Save employee' : 'Update employee')
               : _currentStep < _visibleFormSections.length - 1
               ? 'Next'
               : 'Review details',
-          onPressed: save,
+          onPressed: _handleSavePress,
         ),
         body: AppBackground(
           child: ValidationShake(

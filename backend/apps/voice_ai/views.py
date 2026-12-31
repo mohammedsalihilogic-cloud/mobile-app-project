@@ -14,13 +14,18 @@ from rest_framework.response import Response
 from api.serializers import CustomerSerializer
 from services.ai_provider import AIProviderUnavailable
 from services.grok_service import grok_service
-from services.grok_audio_service import (
-    GrokAudioProcessingError,
+from services.faster_whisper_service import (
+    AudioProcessingError,
     VoiceAudioError,
     transcribe_audio,
 )
 
 from .models import VoiceActionDraft
+from .name_matching import (
+    build_voice_hotwords,
+    find_uncertain_voice_name_matches,
+    get_visible_voice_names,
+)
 from .permissions import IsVoiceAIStaffMember
 from .serializers import (
     CommandInputSerializer,
@@ -38,10 +43,12 @@ def transcribe(request):
     serializer = TranscribeInputSerializer(data=request.data)
     if not serializer.is_valid():
         return Response(serializer.errors, status=status.HTTP_400_BAD_REQUEST)
+    name_records = get_visible_voice_names(request.user)
     try:
         text = transcribe_audio(
             serializer.validated_data['file'],
-            serializer.validated_data['language'],
+            language=serializer.validated_data['language'],
+            hotwords=build_voice_hotwords(name_records),
         )
     except VoiceAudioError as exc:
         return Response(
@@ -53,16 +60,19 @@ def transcribe(request):
             {'detail': str(exc), 'code': 'local_speech_unavailable'},
             status=status.HTTP_503_SERVICE_UNAVAILABLE,
         )
-    except GrokAudioProcessingError as exc:
+    except AudioProcessingError as exc:
         return Response(
             {'detail': str(exc), 'code': 'local_speech_processing_failed'},
             status=status.HTTP_422_UNPROCESSABLE_ENTITY,
         )
-    return Response({'text': text})
+    return Response({
+        'text': text,
+        'name_matches': find_uncertain_voice_name_matches(text, name_records),
+    })
 
 
-def _customer_proposal(transcript):
-    result = grok_service.extract_customer_info(transcript)
+def _customer_proposal(transcript, language):
+    result = grok_service.extract_customer_info(transcript, language=language)
     if not result['ok']:
         return {
             'intent': 'customer_entry',
@@ -83,9 +93,13 @@ def _customer_proposal(transcript):
     }
 
 
-def _employee_search_proposal(transcript, is_superuser):
+def _employee_search_proposal(transcript, is_superuser, language):
     role = 'superuser' if is_superuser else 'staff_manager'
-    result = grok_service.natural_language_query(transcript, role)
+    result = grok_service.natural_language_query(
+        transcript,
+        role,
+        language=language,
+    )
     return {
         'intent': 'employee_search',
         'requires_confirmation': False,
@@ -108,18 +122,22 @@ def command(request):
     language = serializer.validated_data['language']
 
     try:
-        classified = grok_service.classify_voice_intent(transcript)
+        classified = grok_service.classify_voice_intent(
+            transcript,
+            language=language,
+        )
         if not classified['ok']:
             intent = 'ai_assistant_input'
         else:
             intent = classified['data']['intent']
 
         if intent == 'customer_entry':
-            response_data = _customer_proposal(transcript)
+            response_data = _customer_proposal(transcript, language)
         elif intent == 'employee_search':
             response_data = _employee_search_proposal(
                 transcript,
                 request.user.is_superuser,
+                language,
             )
         elif intent == 'report_query':
             response_data = {
@@ -131,7 +149,11 @@ def command(request):
                 },
             }
         else:
-            reply = grok_service.chat(transcript)
+            reply = grok_service.chat(
+                transcript,
+                language=language,
+                reply_style='tanglish' if language == 'ta' else None,
+            )
             response_data = {
                 'intent': 'ai_assistant_input',
                 'requires_confirmation': False,

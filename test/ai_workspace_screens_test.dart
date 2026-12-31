@@ -1,10 +1,12 @@
-import 'dart:typed_data';
-
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:ilogic_mobile_app/core/ui/widgets/glass_button.dart';
+import 'package:ilogic_mobile_app/core/ui/widgets/glass_interactions.dart';
 import 'package:ilogic_mobile_app/features/ai_workspace/ai_workspace_api.dart';
 import 'package:ilogic_mobile_app/features/ai_workspace/ai_workspace_screens.dart';
+import 'package:ilogic_mobile_app/features/ai_workspace/voice_navigation.dart';
+import 'package:ilogic_mobile_app/services/api_service.dart';
 
 class _FakeAiWorkspaceApi implements AiWorkspaceApi {
   int chatCalls = 0;
@@ -13,7 +15,13 @@ class _FakeAiWorkspaceApi implements AiWorkspaceApi {
   int voiceConfirmCalls = 0;
   int profileSaveCalls = 0;
   int draftSaveCalls = 0;
+  int voiceTranscribeCalls = 0;
+  int voiceCommandCalls = 0;
+  final voiceTranscriptionLanguages = <String>[];
+  final voiceCommandLanguages = <String>[];
   Object? resumeError;
+  String transcribedText = 'Create Acme Ltd';
+  String? assistantReply;
 
   @override
   Future<Map<String, dynamic>> assistantHistory() async => {'items': []};
@@ -44,6 +52,17 @@ class _FakeAiWorkspaceApi implements AiWorkspaceApi {
   }
 
   @override
+  Future<Map<String, dynamic>> transcribeVoice({
+    required Uint8List bytes,
+    required String fileName,
+    required String language,
+  }) async {
+    voiceTranscribeCalls++;
+    voiceTranscriptionLanguages.add(language);
+    return {'text': transcribedText};
+  }
+
+  @override
   Future<Map<String, dynamic>> scanDocument({
     required Uint8List bytes,
     required String fileName,
@@ -53,6 +72,12 @@ class _FakeAiWorkspaceApi implements AiWorkspaceApi {
     'scan_id': 3,
     'ocr': {'text': 'Sample document', 'average_confidence': 0.9},
     'data': {'full_name': 'Ada Lovelace'},
+  };
+
+  @override
+  Future<Map<String, dynamic>> documentScanStatus(int scanId) async => {
+    'status': 'draft',
+    'scan_id': scanId,
   };
 
   @override
@@ -69,19 +94,33 @@ class _FakeAiWorkspaceApi implements AiWorkspaceApi {
   Future<Map<String, dynamic>> voiceCommand(
     String transcript,
     String language,
-  ) async => {
-    'intent': 'customer_entry',
-    'requires_confirmation': true,
-    'draft_id': 'draft-1',
-    'proposed_action': {
-      'type': 'create_customer',
-      'data': {
-        'company_name': 'Acme Ltd',
-        'contact_person': 'Ada Lovelace',
-        'phone': '1234567890',
+  ) async {
+    voiceCommandCalls++;
+    voiceCommandLanguages.add(language);
+    if (assistantReply != null) {
+      return {
+        'intent': 'ai_assistant_input',
+        'requires_confirmation': false,
+        'proposed_action': {
+          'operation': 'assistant_reply',
+          'reply': assistantReply,
+        },
+      };
+    }
+    return {
+      'intent': 'customer_entry',
+      'requires_confirmation': true,
+      'draft_id': 'draft-1',
+      'proposed_action': {
+        'type': 'create_customer',
+        'data': {
+          'company_name': 'Acme Ltd',
+          'contact_person': 'Ada Lovelace',
+          'phone': '1234567890',
+        },
       },
-    },
-  };
+    };
+  }
 
   @override
   Future<Map<String, dynamic>> confirmVoice(
@@ -247,6 +286,26 @@ void main() {
     },
   );
 
+  testWidgets('resume timeout stays distinct from a connection failure', (
+    tester,
+  ) async {
+    final api = _FakeAiWorkspaceApi()
+      ..resumeError = ApiException(
+        'API request to http://127.0.0.1:8000/api timed out after 240 seconds.',
+      );
+    await _pumpScreen(tester, ResumeAnalyzerScreen(api: api));
+
+    await tester.enterText(find.byType(TextField).first, 'Resume details');
+    await tester.ensureVisible(find.text('Analyze resume'));
+    await tester.tap(find.text('Analyze resume'));
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 700));
+
+    expect(find.textContaining('timed out'), findsOneWidget);
+    expect(find.textContaining('Cannot connect'), findsNothing);
+    expect(find.text('Retry'), findsOneWidget);
+  });
+
   testWidgets('document scanner starts in a review-before-save state', (
     tester,
   ) async {
@@ -327,8 +386,21 @@ void main() {
     );
 
     await tester.enterText(find.byType(TextField).first, 'Create Acme Ltd');
-    await tester.ensureVisible(find.text('Analyze transcript'));
-    await tester.tap(find.text('Analyze transcript'));
+    await tester.pump();
+    expect(
+      tester.widget<TextField>(find.byType(TextField).first).controller!.text,
+      'Create Acme Ltd',
+    );
+    expect(
+      tester
+          .widget<GlassButton>(
+            find.widgetWithText(GlassButton, 'Analyze recognized text'),
+          )
+          .onPressed,
+      isNotNull,
+    );
+    await tester.ensureVisible(find.text('Analyze recognized text'));
+    await tester.tap(find.text('Analyze recognized text'));
     await tester.pump();
     await tester.pump(const Duration(milliseconds: 400));
     expect(find.text('customer_entry'), findsOneWidget);
@@ -346,6 +418,199 @@ void main() {
     await tester.pump();
     await tester.pump(const Duration(milliseconds: 500));
     expect(api.voiceConfirmCalls, 1);
+  });
+
+  testWidgets('voice assistant displays and speaks assistant replies', (
+    tester,
+  ) async {
+    final calls = <MethodCall>[];
+    final messenger =
+        TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+    messenger.setMockMethodCallHandler(const MethodChannel('flutter_tts'), (
+      call,
+    ) async {
+      calls.add(call);
+      return 1;
+    });
+    addTearDown(
+      () => messenger.setMockMethodCallHandler(
+        const MethodChannel('flutter_tts'),
+        null,
+      ),
+    );
+
+    final api = _FakeAiWorkspaceApi()
+      ..assistantReply = 'There are two active customers.';
+    await _pumpScreen(tester, VoiceAssistantScreen(api: api));
+
+    await tester.enterText(
+      find.byType(TextField).first,
+      'How many customers are active?',
+    );
+    await tester.pump();
+    await tester.ensureVisible(find.text('Analyze recognized text'));
+    await tester.tap(find.text('Analyze recognized text'));
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 400));
+
+    expect(api.voiceCommandCalls, 1);
+    expect(find.text('There are two active customers.'), findsOneWidget);
+    expect(calls.map((call) => call.method), contains('speak'));
+  });
+
+  testWidgets(
+    'Tamil/Tanglish mode uses Tamil API language and answers in Tanglish',
+    (tester) async {
+      final calls = <MethodCall>[];
+      final messenger =
+          TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+      messenger.setMockMethodCallHandler(const MethodChannel('flutter_tts'), (
+        call,
+      ) async {
+        calls.add(call);
+        return 1;
+      });
+      addTearDown(
+        () => messenger.setMockMethodCallHandler(
+          const MethodChannel('flutter_tts'),
+          null,
+        ),
+      );
+
+      final api = _FakeAiWorkspaceApi()
+        ..assistantReply = 'Inga rendu active customers irukanga.';
+      await _pumpScreen(tester, VoiceAssistantScreen(api: api));
+
+      final languageTabs = tester.widget<GlassTabBar>(
+        find.byType(GlassTabBar).last,
+      );
+      expect(languageTabs.selectedIndex, 0);
+      await tester.tap(find.text('Tamil / Tanglish'));
+      await tester.pump();
+      expect(
+        tester.widget<GlassTabBar>(find.byType(GlassTabBar).last).selectedIndex,
+        1,
+      );
+
+      await tester.enterText(
+        find.byType(TextField).first,
+        'enakku active customers count sollu',
+      );
+      await tester.pump();
+      await tester.ensureVisible(find.text('Analyze recognized text'));
+      await tester.tap(find.text('Analyze recognized text'));
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 400));
+
+      expect(api.voiceCommandLanguages, ['ta']);
+      expect(
+        find.text('Inga rendu active customers irukanga.'),
+        findsOneWidget,
+      );
+      expect(calls.map((call) => call.method), contains('setLanguage'));
+      expect(calls.map((call) => call.method), contains('speak'));
+    },
+  );
+
+  testWidgets('voice navigation routes clear commands locally', (tester) async {
+    final previousStaff = ApiService.isStaff;
+    addTearDown(() => ApiService.isStaff = previousStaff);
+    ApiService.isStaff = true;
+    final api = _FakeAiWorkspaceApi();
+    final navigated = <VoiceNavigationIntent>[];
+    await _pumpScreen(
+      tester,
+      VoiceAssistantScreen(api: api, onNavigate: navigated.add),
+    );
+
+    await tester.enterText(find.byType(TextField).first, 'open employees');
+    await tester.pump();
+    await tester.ensureVisible(find.text('Analyze recognized text'));
+    await tester.tap(find.text('Analyze recognized text'));
+    await tester.pump();
+
+    expect(api.voiceCommandCalls, 0);
+    expect(find.text('Understood: Open employees'), findsOneWidget);
+    expect(navigated.single.action, VoiceNavigationAction.openEmployees);
+    expect(find.text('Navigate to Employees'), findsNothing);
+  });
+
+  testWidgets('unclear navigation shows options without calling the API', (
+    tester,
+  ) async {
+    final previousStaff = ApiService.isStaff;
+    addTearDown(() => ApiService.isStaff = previousStaff);
+    ApiService.isStaff = true;
+    final api = _FakeAiWorkspaceApi();
+    await _pumpScreen(
+      tester,
+      VoiceAssistantScreen(api: api, onNavigate: (_) {}),
+    );
+
+    await tester.enterText(find.byType(TextField).first, 'open payroll');
+    await tester.pump();
+    await tester.ensureVisible(find.text('Analyze recognized text'));
+    await tester.tap(find.text('Analyze recognized text'));
+    await tester.pump();
+
+    expect(api.voiceCommandCalls, 0);
+    expect(find.text('Choose a supported command'), findsOneWidget);
+    expect(find.text('Open employees'), findsOneWidget);
+  });
+
+  testWidgets('uncertain voice names require explicit record selection', (
+    tester,
+  ) async {
+    final transcript = 'Mark attendance for employee ruby and intern may not.';
+    final matches = [
+      {
+        'recognized_text': 'ruby',
+        'start': transcript.indexOf('ruby'),
+        'end': transcript.indexOf('ruby') + 'ruby'.length,
+        'entity_type': 'employee',
+        'options': [
+          {'id': 7, 'entity_type': 'employee', 'name': 'Ravi'},
+        ],
+      },
+      {
+        'recognized_text': 'may not',
+        'start': transcript.indexOf('may not'),
+        'end': transcript.indexOf('may not') + 'may not'.length,
+        'entity_type': 'intern',
+        'options': [
+          {'id': 9, 'entity_type': 'intern', 'name': 'Meena'},
+        ],
+      },
+    ];
+    String? resolvedTranscript;
+
+    await tester.pumpWidget(
+      MaterialApp(
+        home: Scaffold(
+          body: VoiceNameMatchReview(
+            transcript: transcript,
+            matches: matches,
+            onResolved: (value) => resolvedTranscript = value,
+          ),
+        ),
+      ),
+    );
+
+    await tester.tap(find.byType(DropdownButton<String>).at(0));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Ravi — employee #7').last);
+    await tester.pumpAndSettle();
+    expect(resolvedTranscript, isNull);
+
+    await tester.tap(find.byType(DropdownButton<String>).at(1));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Meena — intern #9').last);
+    await tester.pumpAndSettle();
+
+    expect(
+      resolvedTranscript,
+      'Mark attendance for employee Ravi and intern Meena.',
+    );
   });
 
   testWidgets('automation history is restricted and available to admins', (

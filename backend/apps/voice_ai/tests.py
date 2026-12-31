@@ -26,14 +26,19 @@ class VoiceAITests(TestCase):
         )
         response = self.client.post(
             '/api/voice/transcribe/',
-            {'file': upload, 'language': 'auto'},
+            {'file': upload, 'language': 'en'},
             format='multipart',
         )
         self.assertEqual(response.status_code, 400)
         self.assertIn('Unsupported audio format', str(response.data))
 
+    @patch('apps.voice_ai.views.get_visible_voice_names', return_value=[])
     @patch('apps.voice_ai.views.transcribe_audio', return_value='Customer Acme')
-    def test_transcribe_returns_text_only(self, transcribe):
+    def test_transcribe_returns_text_and_name_match_options(
+        self,
+        transcribe,
+        visible_names,
+    ):
         upload = SimpleUploadedFile(
             'recording.wav',
             b'RIFF',
@@ -45,7 +50,45 @@ class VoiceAITests(TestCase):
             format='multipart',
         )
         self.assertEqual(response.status_code, 200)
-        self.assertEqual(response.data, {'text': 'Customer Acme'})
+        self.assertEqual(
+            response.data,
+            {'text': 'Customer Acme', 'name_matches': []},
+        )
+        transcribe.assert_called_once()
+        self.assertEqual(transcribe.call_args.args[0].name, upload.name)
+        self.assertEqual(
+            transcribe.call_args.kwargs,
+            {'language': 'en', 'hotwords': ''},
+        )
+        visible_names.assert_called_once_with(self.staff)
+
+    @patch('apps.voice_ai.views.get_visible_voice_names', return_value=[])
+    @patch('apps.voice_ai.views.transcribe_audio', return_value='வணக்கம்')
+    def test_tamil_transcription_passes_the_selected_language(
+        self,
+        transcribe,
+        visible_names,
+    ):
+        upload = SimpleUploadedFile(
+            'recording.wav',
+            b'RIFF',
+            content_type='audio/wav',
+        )
+        response = self.client.post(
+            '/api/voice/transcribe/',
+            {'file': upload, 'language': 'ta'},
+            format='multipart',
+        )
+
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.data['text'], 'வணக்கம்')
+        transcribe.assert_called_once()
+        self.assertEqual(transcribe.call_args.args[0].name, upload.name)
+        self.assertEqual(
+            transcribe.call_args.kwargs,
+            {'language': 'ta', 'hotwords': ''},
+        )
+        visible_names.assert_called_once_with(self.staff)
 
     @patch('apps.voice_ai.views.grok_service.extract_customer_info')
     @patch('apps.voice_ai.views.grok_service.classify_voice_intent')
@@ -73,6 +116,38 @@ class VoiceAITests(TestCase):
         self.assertTrue(response.data['requires_confirmation'])
         self.assertEqual(response.data['proposed_action']['operation'], 'create_customer')
         self.assertEqual(VoiceActionDraft.objects.count(), 1)
+
+    @patch('apps.voice_ai.views.grok_service.chat')
+    @patch('apps.voice_ai.views.grok_service.classify_voice_intent')
+    def test_tamil_conversation_requests_latin_tanglish_reply(
+        self,
+        classify,
+        chat,
+    ):
+        transcript = 'எனக்கு active customers count சொல்லுங்க'
+        classify.return_value = {
+            'ok': True,
+            'data': {'intent': 'ai_assistant_input', 'confidence': 0.99},
+        }
+        chat.return_value = {'reply': 'Rendu active customers irukanga.'}
+
+        response = self.client.post(
+            '/api/voice/command/',
+            {'transcript': transcript, 'language': 'ta'},
+            format='json',
+        )
+
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(
+            response.data['proposed_action']['reply'],
+            'Rendu active customers irukanga.',
+        )
+        classify.assert_called_once_with(transcript, language='ta')
+        chat.assert_called_once_with(
+            transcript,
+            language='ta',
+            reply_style='tanglish',
+        )
 
     def test_confirm_saves_edited_customer_only_after_confirmation(self):
         draft = VoiceActionDraft.objects.create(

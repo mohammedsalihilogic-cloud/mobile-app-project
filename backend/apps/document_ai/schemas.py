@@ -84,7 +84,8 @@ DOCUMENT_SCHEMAS = {
     'visiting_card': (
         VISITING_CARD_SCHEMA,
         'Extract contact and company details from this visiting card. '
-        'Return null for fields that are not explicitly present.',
+        'Copy email addresses and phone numbers exactly as printed. '
+        'Return null for fields that are absent or unclear; do not infer or correct values.',
     ),
     'invoice': (
         INVOICE_SCHEMA,
@@ -94,12 +95,14 @@ DOCUMENT_SCHEMAS = {
     'resume': (
         RESUME_SCHEMA,
         'Extract personal, education, experience, and skill details from this resume. '
-        'Do not invent missing facts.',
+        'Copy email addresses and phone numbers exactly as printed. '
+        'Return null or an empty list for missing or unclear facts; do not infer or correct values.',
     ),
     'id_document': (
         ID_DOCUMENT_SCHEMA,
         'Extract only the identity document fields defined by the schema. '
-        'Do not infer or reformat uncertain identity numbers.',
+        'Preserve dates exactly as printed. Return null for missing or ambiguous dates; '
+        'do not infer, normalize, or reformat identity values.',
     ),
     'generic': (
         GENERIC_SCHEMA,
